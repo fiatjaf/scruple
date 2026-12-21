@@ -6,8 +6,9 @@ use redb::{
 };
 use thiserror::Error;
 
-use crate::codec::Decoder;
+use crate::codec::{Decoder, Encoder};
 use crate::crypto::Hash32;
+use crate::drivechain::DrivechainState;
 use crate::pow::U256;
 use crate::types::{Block, BlockHeader, OutPoint, Output, Utxo};
 
@@ -134,6 +135,11 @@ pub struct BlockUndo {
     pub created: Vec<OutPoint>,
     /// `(OutPoint, Utxo)` pairs spent by this block (restored to UTXO set when rolling back).
     pub spent: Vec<(OutPoint, Utxo)>,
+    /// Drivechain state before this block (`None` before activation). Lets a reorg recover the
+    /// fork point's state even when the fork block's own undo record was pruned.
+    pub drivechain_before: Option<DrivechainState>,
+    /// Drivechain state after this block (`None` before activation).
+    pub drivechain: Option<DrivechainState>,
 }
 
 /// Atomic active-chain update applied inside a single `redb::WriteTransaction`.
@@ -1504,8 +1510,31 @@ fn encode_undo(undo: &BlockUndo) -> Vec<u8> {
         buf.extend_from_slice(&encode_outpoint_key(op));
         buf.extend_from_slice(&encode_utxo(utxo));
     }
+    // Optional trailer: flags (bit 0 = before, bit 1 = after, bit 2 = states carry `owed`, bit 3
+    // = candidates are bundles) then the present states.
+    if undo.drivechain_before.is_some() || undo.drivechain.is_some() {
+        let mut enc = Encoder::new();
+        enc.write_u8(
+            u8::from(undo.drivechain_before.is_some())
+                | (u8::from(undo.drivechain.is_some()) << 1)
+                | DC_UNDO_WITH_OWED
+                | DC_UNDO_WITH_BUNDLES,
+        );
+        for dc in [&undo.drivechain_before, &undo.drivechain]
+            .into_iter()
+            .flatten()
+        {
+            dc.encode(&mut enc);
+        }
+        buf.extend_from_slice(enc.as_slice());
+    }
     buf
 }
+
+/// Undo trailer flag: the drivechain states include their `owed` payouts.
+const DC_UNDO_WITH_OWED: u8 = 4;
+/// Undo trailer flag: drivechain candidates and owed payouts are bundles of receivers.
+const DC_UNDO_WITH_BUNDLES: u8 = 8;
 
 fn decode_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
     if bytes.len() < 8 {
@@ -1538,7 +1567,10 @@ fn decode_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
     let spent_bytes = spent_len
         .checked_mul(16 + UTXO_BYTES)
         .ok_or_else(|| StorageError::Corrupt("undo spent overflow".into()))?;
-    if pos.checked_add(spent_bytes) != Some(bytes.len()) {
+    if pos
+        .checked_add(spent_bytes)
+        .is_none_or(|end| end > bytes.len())
+    {
         return Err(StorageError::Corrupt("undo spent length mismatch".into()));
     }
     let mut spent = Vec::with_capacity(spent_len);
@@ -1550,7 +1582,48 @@ fn decode_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
         spent.push((decode_outpoint_key(&key), utxo));
     }
 
-    Ok(BlockUndo { created, spent })
+    let (drivechain_before, drivechain) = if pos == bytes.len() {
+        (None, None)
+    } else {
+        let mut dec = Decoder::new(&bytes[pos..]);
+        let decode_states = |dec: &mut Decoder<'_>| {
+            let flags = dec.read_u8()?;
+            // Records written before `owed` existed lack bit 2.
+            let with_owed = flags & DC_UNDO_WITH_OWED != 0;
+            // ...and before bundles, bit 3.
+            let with_bundles = flags & DC_UNDO_WITH_BUNDLES != 0;
+            let before = if flags & 1 != 0 {
+                Some(DrivechainState::decode_versioned(
+                    dec,
+                    with_owed,
+                    with_bundles,
+                )?)
+            } else {
+                None
+            };
+            let after = if flags & 2 != 0 {
+                Some(DrivechainState::decode_versioned(
+                    dec,
+                    with_owed,
+                    with_bundles,
+                )?)
+            } else {
+                None
+            };
+            dec.ensure_eof()?;
+            Ok((before, after))
+        };
+        decode_states(&mut dec).map_err(|e: crate::codec::CodecError| {
+            StorageError::Corrupt(format!("undo drivechain state: {e}"))
+        })?
+    };
+
+    Ok(BlockUndo {
+        created,
+        spent,
+        drivechain_before,
+        drivechain,
+    })
 }
 
 #[cfg(test)]
@@ -1575,10 +1648,22 @@ mod tests {
         };
         assert_eq!(decode_utxo(&encode_utxo(&utxo)).unwrap(), utxo);
 
-        let undo = BlockUndo {
+        let mut undo = BlockUndo {
             created: vec![op],
             spent: vec![(op, utxo)],
+            drivechain_before: None,
+            drivechain: None,
         };
+        assert_eq!(decode_undo(&encode_undo(&undo)).unwrap(), undo);
+        let mut dc = DrivechainState {
+            treasury: Some(op),
+            ..Default::default()
+        };
+        dc.slots[1].balance = 42;
+        undo.drivechain = Some(dc.clone());
+        assert_eq!(decode_undo(&encode_undo(&undo)).unwrap(), undo);
+        dc.slots[1].balance = 7;
+        undo.drivechain_before = Some(dc);
         assert_eq!(decode_undo(&encode_undo(&undo)).unwrap(), undo);
     }
 

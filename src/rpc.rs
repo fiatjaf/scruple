@@ -12,14 +12,16 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::chain::{ResolvedInput, MAX_HEADERS_RANGE};
+use crate::chain::{ChainState, ResolvedInput, TemplateOptions, MAX_HEADERS_RANGE};
 use crate::crypto::{
     format_address, format_address_bech32m, parse_address, parse_address_for_network,
-    parse_address_with_network, Hash32,
+    parse_address_with_network, validate_public_key_curve, Hash32, PK_LEN,
 };
+use crate::drivechain::{self, Bundle, LocalVote, TaggedKey, TaggedOutput, SLOTS};
 use crate::p2p::{NodeContext, MAX_TX_BUMP_LEN};
 use crate::params::{
-    NetworkParams, BLOCK_REWARD, BLOCK_VERSION, DUST_FLOOR, MAX_BLOCK_SIZE, MAX_TX_SIZE,
+    NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, BLOCK_REWARD, BLOCK_VERSION, DUST_FLOOR,
+    MAX_BLOCK_SIZE, MAX_TX_SIZE,
 };
 use crate::pow::{
     bits_to_target, random_start_nonce, work_from_bits, RandomXMiner, RandomXMode, U256,
@@ -1626,6 +1628,320 @@ fn wait_tip(ctx: &Arc<NodeContext>, params: &serde_json::Value, deadline: Instan
     ok_resp(value)
 }
 
+fn parse_drivechain_slot(params: &serde_json::Value) -> Result<u8, String> {
+    match params.get("slot").and_then(|v| v.as_u64()) {
+        Some(n) if (n as usize) < SLOTS => Ok(n as u8),
+        _ => Err(format!("'slot' must be an integer in 0..{SLOTS}")),
+    }
+}
+
+/// Parse a template request's optional `votes` param:
+///
+/// - `votes`: `[{slot, vote: "up"|"down"|"abstain", bundle?, candidate?}]`. `up` names the
+///   candidate by its `bundle` id (it abstains while no such candidate is live), or by its current
+///   `candidate` index. Slots not listed abstain.
+///
+/// Returns the options and a JSON summary for the response.
+fn parse_template_options(
+    c: &ChainState,
+    params: &serde_json::Value,
+) -> Result<(TemplateOptions, serde_json::Value), String> {
+    let net = c.params.network;
+    let mut opts = TemplateOptions::default();
+    let mut summary = serde_json::Map::new();
+    if let Some(votes) = params.get("votes").filter(|v| !v.is_null()) {
+        let votes = votes.as_array().ok_or("'votes' must be an array")?;
+        let mut seen = [false; SLOTS];
+        for v in votes {
+            let slot = parse_drivechain_slot(v)? as usize;
+            if std::mem::replace(&mut seen[slot], true) {
+                return Err(format!("slot {slot} voted twice"));
+            }
+            opts.votes[slot] = match v.get("vote").and_then(|x| x.as_str()) {
+                Some("abstain") => LocalVote::Abstain,
+                Some("down") => LocalVote::Down,
+                Some("up") => {
+                    match (v.get("bundle").and_then(|x| x.as_str()), v.get("candidate")) {
+                        (Some(id), _) => LocalVote::Up(parse_hash32_hex(id, "bundle")?),
+                        (None, Some(j)) => {
+                            let j = j.as_u64().ok_or("'candidate' must be an index")? as usize;
+                            c.drivechain_state()
+                                .and_then(|st| {
+                                    st.slots[slot].candidates.get(j).map(|x| x.bundle.id())
+                                })
+                                .map(LocalVote::Up)
+                                .ok_or_else(|| format!("slot {slot} has no candidate {j}"))?
+                        }
+                        _ => return Err("an 'up' vote needs 'bundle' or 'candidate'".into()),
+                    }
+                }
+                _ => return Err("'vote' must be one of: abstain, up, down".into()),
+            };
+        }
+        summary.insert(
+            "votes".into(),
+            opts.votes
+                .iter()
+                .map(|v| match v {
+                    LocalVote::Abstain => serde_json::json!({ "vote": "abstain" }),
+                    LocalVote::Down => serde_json::json!({ "vote": "down" }),
+                    LocalVote::Up(id) => {
+                        serde_json::json!({ "vote": "up", "bundle": hex::encode(id) })
+                    }
+                })
+                .collect(),
+        );
+    }
+    Ok((opts, serde_json::Value::Object(summary)))
+}
+
+/// Parse the optional `refund_key` param: the creator's 83-byte pubkey that can take a tagged
+/// output back until it is swept.
+fn parse_refund_key(params: &serde_json::Value) -> Result<Option<[u8; PK_LEN]>, String> {
+    let Some(h) = params.get("refund_key").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    hex::decode(h)
+        .ok()
+        .and_then(|b| <[u8; PK_LEN]>::try_from(b).ok())
+        .filter(|k| drivechain::is_valid_refund_key(k) && validate_public_key_curve(k).is_ok())
+        .map(Some)
+        .ok_or_else(|| "'refund_key' must be a 166-char hex SQIsign public key".into())
+}
+
+/// Parse the fake keys of one tagged output, given as a hex array, with the optional refund key.
+fn parse_fake_keys(params: &serde_json::Value) -> Result<TaggedOutput, String> {
+    const ERR: &str =
+        "'fake_keys' must be the deposit key or the peg-out bundle keys of one output";
+    let keys = params
+        .get("fake_keys")
+        .and_then(|v| v.as_array())
+        .ok_or(ERR)?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|b| <[u8; PK_LEN]>::try_from(b).ok())
+                .and_then(|k| TaggedKey::parse(&k))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(ERR)?;
+    TaggedOutput::new(keys, parse_refund_key(params)?)
+        .filter(TaggedOutput::is_restricted)
+        .ok_or_else(|| ERR.into())
+}
+
+/// JSON of a bundle: its id, total and receivers.
+fn bundle_json(net: crate::params::Network, b: &Bundle) -> serde_json::Value {
+    serde_json::json!({
+        "bundle": hex::encode(b.id()),
+        "amount": b.total(),
+        "receivers": b.receivers().iter().map(|o| serde_json::json!({
+            "receiver": format_address_bech32m(net, o.addr_version, &o.addr_hash),
+            "amount": o.amount,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Drivechain peg RPCs. Deposit/propose register the tagged output with this node's miner and
+/// return its address (`1-of-N {K, keys.., refund_key}`, or `1-of-N {K, keys..}` without a refund
+/// key) that the user must pay (with any wallet) for the request to be swept.
+fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Value) -> RpcResponse {
+    let mut c = ctx.chain.lock().unwrap();
+    let net = c.params.network;
+    let addr = |h: &Hash32| format_address_bech32m(net, 2, h);
+    let key_resp = |o: &TaggedOutput| {
+        serde_json::json!({
+            "address": addr(&o.address()),
+            "fake_keys": o.keys().iter().map(|k| hex::encode(k.to_key())).collect::<Vec<_>>(),
+            "refund_key": o.refund.map(hex::encode),
+        })
+    };
+    match method {
+        "drivechain_info" => {
+            let next_height = c.height() + 1;
+            let state = c.drivechain_state();
+            let slots: Vec<serde_json::Value> = state
+                .as_ref()
+                .map(|st| {
+                    st.slots
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            serde_json::json!({
+                                "slot": i,
+                                "balance": s.balance,
+                                "candidates": s.candidates.iter().enumerate().map(|(j, cand)| {
+                                    let mut v = bundle_json(net, &cand.bundle);
+                                    v["index"] = j.into();
+                                    v["votes"] = cand.votes.into();
+                                    v["height"] = cand.height.into();
+                                    v
+                                }).collect::<Vec<_>>(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let requests: Vec<serde_json::Value> =
+                c.drivechain_requests().iter().map(key_resp).collect();
+            let treasury = state.as_ref().and_then(|st| st.treasury);
+            let treasury_amount = treasury
+                .and_then(|op| c.get_utxo(&op))
+                .map(|u| u.output.amount);
+            ok_resp(serde_json::json!({
+                "activation_height": c.params.drivechain_activation_height,
+                "period_blocks": c.params.drivechain_period,
+                "threshold": c.params.drivechain_threshold,
+                "active": state.is_some(),
+                "period": state.as_ref().map(|st| st.period),
+                "next_block_period": drivechain::period_of(&c.params, next_height),
+                "treasury_outpoint": treasury,
+                "treasury_amount": treasury_amount,
+                "treasury_address": state
+                    .as_ref()
+                    .filter(|st| st.treasury.is_some())
+                    .map(|st| addr(&st.committed_key().address())),
+                "state_hash": state.as_ref().map(|st| hex::encode(st.hash())),
+                "committed_state_hash": state.as_ref().map(|st| hex::encode(st.committed)),
+                "bootstrap_address": state
+                    .as_ref()
+                    .filter(|st| st.treasury.is_none())
+                    .map(|st| addr(&st.treasury_address())),
+                "slots": slots,
+                "owed": state.as_ref().map(|st| st.owed.iter().map(|(i, b)| {
+                    let mut v = bundle_json(net, b);
+                    v["slot"] = (*i).into();
+                    v
+                }).collect::<Vec<_>>()).unwrap_or_default(),
+                "pending_requests": requests,
+            }))
+        }
+        "drivechain_deposit" => {
+            let slot = match parse_drivechain_slot(params) {
+                Ok(s) => s,
+                Err(e) => return err_resp(e),
+            };
+            let dest = match params.get("dest").and_then(|v| v.as_str()) {
+                Some(d) => match parse_hash32_hex(d, "dest") {
+                    Ok(h) => h,
+                    Err(e) => return err_resp(e),
+                },
+                None => return err_resp("missing 'dest' (64-char hex sidechain destination)"),
+            };
+            let refund = match parse_refund_key(params) {
+                Ok(r) => r,
+                Err(e) => return err_resp(e),
+            };
+            let output = TaggedKey::Deposit { slot, dest }.output(refund);
+            c.drivechain_register(output.clone());
+            ok_resp(key_resp(&output))
+        }
+        "drivechain_propose" => {
+            let slot = match parse_drivechain_slot(params) {
+                Ok(s) => s,
+                Err(e) => return err_resp(e),
+            };
+            let Some(list) = params.get("receivers").and_then(|v| v.as_array()) else {
+                return err_resp("missing 'receivers' array of {receiver, amount}");
+            };
+            let mut receivers = Vec::with_capacity(list.len());
+            for r in list {
+                let Some(addr) = r.get("receiver").and_then(|v| v.as_str()) else {
+                    return err_resp("each receiver needs a 'receiver' address");
+                };
+                let (addr_version, addr_hash, _) = match parse_address_for_network(addr, net) {
+                    Ok(v) => v,
+                    Err(e) => return err_resp(e),
+                };
+                let amount = match r.get("amount").and_then(|v| v.as_u64()) {
+                    Some(a) if a > 0 => a,
+                    _ => return err_resp("'amount' must be a positive integer (grains)"),
+                };
+                receivers.push(Output::new(addr_version, addr_hash, amount));
+            }
+            let Some(bundle) = Bundle::new(receivers) else {
+                return err_resp(format!(
+                    "'receivers' must be 1 to {} distinct receivers whose total fits in a u64",
+                    drivechain::MAX_BUNDLE
+                ));
+            };
+            let refund = match parse_refund_key(params) {
+                Ok(r) => r,
+                Err(e) => return err_resp(e),
+            };
+            let output = TaggedOutput::withdraw(slot, &bundle, refund);
+            c.drivechain_register(output.clone());
+            let mut resp = key_resp(&output);
+            resp["bundle"] = bundle_json(net, &bundle);
+            ok_resp(resp)
+        }
+        _ => err_resp("unknown drivechain method"),
+    }
+}
+
+/// Relay an announcement of the output with `fake_keys` (and optional `refund_key`), or of every
+/// locally registered output, so every miner can sweep the confirmed outputs, not only this
+/// node's.
+fn drivechain_announce(ctx: &Arc<NodeContext>, params: &serde_json::Value) -> RpcResponse {
+    let (res, tx, dsproofs) = {
+        let mut c = ctx.chain.lock().unwrap();
+        let keys: Vec<TaggedOutput> = if params.get("fake_keys").is_some_and(|v| !v.is_null()) {
+            match parse_fake_keys(params) {
+                Ok(o) => vec![o],
+                Err(e) => return err_resp(e),
+            }
+        } else {
+            c.drivechain_requests().to_vec()
+        };
+        let addrs: Vec<Hash32> = keys.iter().map(|k| k.address()).collect();
+        let next_height = c.height() + 1;
+        let maturity = c.params.coinbase_maturity;
+        let inputs: Vec<(OutPoint, Utxo, TaggedOutput)> = if addrs.is_empty() {
+            Vec::new()
+        } else {
+            c.utxos_for_addresses(&addrs)
+                .into_iter()
+                .filter(|(op, u)| {
+                    u.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
+                        && (!u.is_coinbase || next_height >= op.height.saturating_add(maturity))
+                })
+                .filter_map(|(op, u)| {
+                    let k = keys.iter().find(|k| k.address() == u.output.addr_hash)?;
+                    Some((op, u, k.clone()))
+                })
+                .collect()
+        };
+        if inputs.is_empty() {
+            return err_resp("no confirmed, mature outputs pay the fake keys' address yet");
+        }
+        let Some(tx) = drivechain::build_announcement(&inputs) else {
+            return err_resp(format!(
+                "funded amount does not cover the {DUST_FLOOR}-grain dust floor plus the relay fee"
+            ));
+        };
+        let res = c.add_to_mempool(tx.clone());
+        (res, tx, c.take_pending_dsproofs())
+    };
+    for proof in dsproofs {
+        ctx.broadcast_dsproof(&proof, None);
+    }
+    match res {
+        Ok((txid, _)) => {
+            ctx.relay_tx(&tx, true);
+            ok_resp(serde_json::json!({
+                "txid": hex::encode(txid),
+                "announced": drivechain::announced_keys(&tx)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|o| o.keys().iter().map(|k| hex::encode(k.to_key())).collect::<Vec<_>>())
+                    .collect::<Vec<_>>(),
+            }))
+        }
+        Err(e) => err_resp(e.to_string()),
+    }
+}
+
 fn dispatch_rpc(
     ctx: &Arc<NodeContext>,
     req: RpcRequest,
@@ -1639,6 +1955,11 @@ fn dispatch_rpc(
         "info" => ok_resp(serde_json::to_value(chain_info(ctx)).unwrap()),
 
         "wait_tip" => wait_tip(ctx, &req.params, deadline),
+
+        "drivechain_info" | "drivechain_deposit" | "drivechain_propose" => {
+            drivechain_rpc(ctx, req.method.as_str(), &req.params)
+        }
+        "drivechain_announce" => drivechain_announce(ctx, &req.params),
 
         "seen_addresses" => {
             let filter = match parse_addr_hash_filter(&req.params) {
@@ -1960,20 +2281,23 @@ fn dispatch_rpc(
                 Ok(v) => v,
                 Err(e) => return err_resp(e),
             };
-            let (mut block, seed, height) = match ctx
-                .chain
-                .lock()
-                .unwrap()
-                .try_build_block_template_to(ver, reward_hash)
-            {
+            let built = {
+                let c = ctx.chain.lock().unwrap();
+                parse_template_options(&c, &req.params).and_then(|(opts, summary)| {
+                    c.try_build_block_template_with(ver, reward_hash, &opts)
+                        .map(|t| (t, summary))
+                        .map_err(|e| e.to_string())
+                })
+            };
+            let ((mut block, seed, height), summary) = match built {
                 Ok(v) => v,
-                Err(e) => return err_resp(e.to_string()),
+                Err(e) => return err_resp(e),
             };
             // Randomize the 64-bit starting nonce per template so multiple LAN rigs calling
             // `get_block_template` (even with the same payout address) never duplicate work.
             block.header.nonce = random_start_nonce();
             let raw = block.to_bytes();
-            ok_resp(serde_json::json!({
+            let mut resp = serde_json::json!({
                 "height": height,
                 "prev_hash": hex::encode(block.header.prev_hash),
                 "merkle_root": hex::encode(block.header.merkle_root),
@@ -1984,7 +2308,11 @@ fn dispatch_rpc(
                 "tx_count": block.transactions.len(),
                 "header_hex": hex::encode(block.header.to_bytes()),
                 "block_hex": hex::encode(&raw),
-            }))
+            });
+            if let (Some(r), serde_json::Value::Object(extra)) = (resp.as_object_mut(), summary) {
+                r.extend(extra);
+            }
+            ok_resp(resp)
         }
 
         "submit_block" => {
@@ -2187,14 +2515,16 @@ fn dispatch_rpc(
                     return err_resp("node is shutting down");
                 }
                 // Build template under short lock, search nonce across worker threads without holding chain lock.
-                let (mut block, seed, _next_h) = match ctx
-                    .chain
-                    .lock()
-                    .unwrap()
-                    .try_build_block_template_to(ver, reward_hash)
-                {
+                let built = {
+                    let c = ctx.chain.lock().unwrap();
+                    parse_template_options(&c, &req.params).and_then(|(opts, _)| {
+                        c.try_build_block_template_with(ver, reward_hash, &opts)
+                            .map_err(|e| e.to_string())
+                    })
+                };
+                let (mut block, seed, _next_h) = match built {
                     Ok(v) => v,
-                    Err(e) => return err_resp(e.to_string()),
+                    Err(e) => return err_resp(e),
                 };
                 let cancel = Arc::new(AtomicBool::new(false));
                 let watcher_done = Arc::new(AtomicBool::new(false));
@@ -2495,6 +2825,8 @@ pub struct ContinuousMineConfig {
     /// How frequently live hashrate stats are printed to stderr (default 5s).
     pub stats_interval: Duration,
     pub idle: Option<crate::idle::IdleConfig>,
+    /// Drivechain votes asked for in every template (`get_block_template`'s `votes` param).
+    pub votes: Vec<serde_json::Value>,
 }
 
 /// Summary statistics returned when [`run_continuous_miner`] stops cleanly.
@@ -2842,7 +3174,7 @@ where
         let tpl = match call_rpc(
             &config.rpc_addr,
             "get_block_template",
-            serde_json::json!({ "address": &current_reward_address }),
+            serde_json::json!({ "address": &current_reward_address, "votes": &config.votes }),
             cookie_now.as_deref(),
         ) {
             Ok(v) => {
@@ -3261,6 +3593,58 @@ mod tests {
         assert!(peers.is_array());
 
         ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_block_template_votes_param() {
+        let dir = temp_dir("gbt_votes");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let addr_str = addr.to_string();
+        let gbt = |params: serde_json::Value| {
+            call_rpc(&addr_str, "get_block_template", params, Some(&cookie))
+        };
+        let reward_addr = format!("xsl1:{}", hex::encode([0x42u8; 32]));
+
+        // Votes are echoed per slot, unlisted slots abstaining.
+        let bundle = hex::encode([0x43u8; 32]);
+        let tpl = gbt(serde_json::json!({
+            "address": reward_addr,
+            "votes": [
+                { "slot": 0, "vote": "down" },
+                { "slot": 2, "vote": "up", "bundle": bundle },
+            ],
+        }))
+        .unwrap();
+        assert_eq!(tpl["votes"][0], serde_json::json!({ "vote": "down" }));
+        assert_eq!(tpl["votes"][1], serde_json::json!({ "vote": "abstain" }));
+        assert_eq!(
+            tpl["votes"][2],
+            serde_json::json!({ "vote": "up", "bundle": bundle })
+        );
+        assert!(gbt(serde_json::json!({ "address": reward_addr }))
+            .unwrap()
+            .get("votes")
+            .is_none());
+
+        // Bad params are rejected, not ignored.
+        let bad_votes = [
+            serde_json::json!([{ "slot": 6, "vote": "down" }]),
+            serde_json::json!([{ "slot": 1, "vote": "down" }, { "slot": 1, "vote": "abstain" }]),
+            serde_json::json!([{ "slot": 1, "vote": "up", "bundle": "abcd" }]),
+            serde_json::json!([{ "slot": 1, "vote": "up" }]),
+            serde_json::json!([{ "slot": 1, "vote": "up", "candidate": 0 }]),
+            serde_json::json!([{ "slot": 1, "vote": "sideways" }]),
+            serde_json::json!({ "slot": 1, "vote": "down" }),
+        ];
+        for votes in bad_votes {
+            assert!(
+                gbt(serde_json::json!({ "address": reward_addr, "votes": votes })).is_err(),
+                "accepted {votes}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3850,6 +4234,7 @@ mod tests {
             poll_interval: Duration::from_millis(200),
             stats_interval: Duration::from_secs(60),
             idle: None,
+            votes: Vec::new(),
         };
         let stop = Arc::new(AtomicBool::new(false));
         let stats = run_continuous_miner_with_payout(&cfg, stop, |_height, _used| {
@@ -4095,6 +4480,7 @@ mod tests {
             poll_interval: Duration::from_millis(200),
             stats_interval: Duration::from_secs(60),
             idle: None,
+            votes: Vec::new(),
         };
         let err = run_continuous_miner(&cfg_no_path, Arc::new(AtomicBool::new(false))).unwrap_err();
         assert!(
@@ -4114,6 +4500,7 @@ mod tests {
             poll_interval: Duration::from_millis(200),
             stats_interval: Duration::from_secs(60),
             idle: None,
+            votes: Vec::new(),
         };
         let stats = run_continuous_miner(&cfg_reload, Arc::new(AtomicBool::new(false)))
             .expect("miner should reload rotated .cookie and mine 1 block");
@@ -4592,6 +4979,7 @@ mod tests {
                 poll_interval: Duration::from_millis(200),
                 stats_interval: Duration::from_secs(60),
                 idle: None,
+                votes: Vec::new(),
             };
             let err = run_continuous_miner(&cfg, Arc::new(AtomicBool::new(false)))
                 .expect_err(&format!("case {label} must reject tampered template"));
@@ -4716,6 +5104,7 @@ mod tests {
             poll_interval: Duration::from_millis(200),
             stats_interval: Duration::from_secs(60),
             idle: None,
+            votes: Vec::new(),
         };
         let started = Instant::now();
         let stats = run_continuous_miner(&cfg, stop)

@@ -13,6 +13,9 @@ use crate::crypto::{
     blake3_domain, check_signature_hints_fast, validate_public_key_curve, verify_signature,
     CryptoError, Hash32,
 };
+use crate::drivechain::{
+    self, DrivechainState, LocalVote, PendingInput, TaggedKey, TaggedOutput, SLOTS,
+};
 use crate::params::{
     is_supported_addr_version, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1,
     ADDR_VERSION_SQISIGN_L1, BLOCK_REWARD, BLOCK_VERSION, CONSENSUS_MIN_OUTPUT,
@@ -461,8 +464,18 @@ pub struct ChainState {
     clock_skew_warnings: u64,
     reorg_requeued_txs: Vec<Transaction>,
     newly_confirmed_txids: Vec<Hash32>,
+    /// Drivechain deposit/candidate outputs this node's miner will sweep into the treasury tx.
+    drivechain_requests: Vec<TaggedOutput>,
+
     #[cfg(test)]
     pub(crate) find_reorg_path_calls: AtomicU64,
+}
+
+/// What a miner asks of a block template besides its reward address.
+#[derive(Debug, Clone, Default)]
+pub struct TemplateOptions {
+    /// Votes on each drivechain slot's live peg-out candidates, cast in the treasury tx.
+    pub votes: [LocalVote; SLOTS],
 }
 
 impl ChainState {
@@ -623,6 +636,7 @@ impl ChainState {
             clock_skew_warnings: 0,
             reorg_requeued_txs: Vec::new(),
             newly_confirmed_txids: Vec::new(),
+            drivechain_requests: Vec::new(),
             #[cfg(test)]
             find_reorg_path_calls: AtomicU64::new(0),
         })
@@ -2146,6 +2160,131 @@ impl ChainState {
 
     /// Validate a transaction against an explicit UTXO map and target block height.
     /// Returns the transaction fee on success.
+    /// Drivechain state after block `hash` at `height` (`None` before activation).
+    fn drivechain_state_at(
+        &self,
+        hash: &Hash32,
+        height: u64,
+    ) -> Result<Option<DrivechainState>, ChainError> {
+        if !drivechain::is_active(&self.params, height) {
+            return Ok(None);
+        }
+        Ok(self.store.get_undo(hash)?.and_then(|u| u.drivechain))
+    }
+
+    /// Drivechain state at the active tip (`None` before activation).
+    pub fn drivechain_state(&self) -> Option<DrivechainState> {
+        self.drivechain_state_at(&self.tip_entry.hash, self.tip_entry.height)
+            .ok()
+            .flatten()
+    }
+
+    /// State the next block builds on: the tip's, or the initial one if it activates next.
+    fn drivechain_next_base(&self) -> Option<DrivechainState> {
+        let next_height = self.height() + 1;
+        if next_height == self.params.drivechain_activation_height {
+            return Some(drivechain::initial_state(&self.params));
+        }
+        self.drivechain_state()
+    }
+
+    /// Ask the local miner to sweep the outputs paying `key.address()` into the treasury tx.
+    pub fn drivechain_register(&mut self, key: TaggedOutput) {
+        const MAX_DRIVECHAIN_REQUESTS: usize = 256;
+        if self.drivechain_requests.contains(&key) {
+            return;
+        }
+        if self.drivechain_requests.len() >= MAX_DRIVECHAIN_REQUESTS {
+            self.drivechain_requests.remove(0);
+        }
+        self.drivechain_requests.push(key);
+    }
+
+    pub fn drivechain_requests(&self) -> &[TaggedOutput] {
+        &self.drivechain_requests
+    }
+
+    /// Non-consensus: treasury txs are built by miners in their templates, never relayed. The
+    /// only relayed txs touching tagged outputs are announcements, which are kept in the mempool
+    /// (never in templates) so miners can read the tagged keys and sweep them.
+    fn check_mempool_drivechain(&self, tx: &Transaction) -> Result<(), ChainError> {
+        let reveals_restricted = tx
+            .auth
+            .iter()
+            .any(|a| drivechain::reveals_restricted(a) && !drivechain::is_refund_spend(a));
+        let pays_plain_k = tx.outputs.iter().any(drivechain::pays_plain_k);
+        let active = drivechain::is_active(&self.params, self.height() + 1);
+        let spends_treasury = self
+            .drivechain_state()
+            .and_then(|s| s.treasury)
+            .is_some_and(|op| tx.inputs.contains(&op));
+        let is_announcement = active && drivechain::announced_keys(tx).is_some();
+        if spends_treasury || ((reveals_restricted || (active && pays_plain_k)) && !is_announcement)
+        {
+            return Err(ChainError::InvalidTx(
+                "non-standard tx: drivechain treasury txs are only built by miners".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Build the miner's treasury tx for the next block, casting `votes`, if there is anything
+    /// to do.
+    fn build_drivechain_tx(
+        &self,
+        next_height: u64,
+        votes: &[LocalVote; SLOTS],
+    ) -> Option<Transaction> {
+        let base = self.drivechain_next_base()?;
+        let treasury_utxo = self.store.get_utxo(&base.treasury?).ok().flatten()?;
+        // Outputs registered locally plus every one announced in the mempool. Outputs that a
+        // mempool tx is refunding to their creator are left alone.
+        let mut keys: Vec<TaggedOutput> = self.drivechain_requests.clone();
+        let mut refunding: HashSet<OutPoint> = HashSet::new();
+        for entry in self.mempool.values() {
+            match drivechain::announced_keys(&entry.tx) {
+                Some(announced) => {
+                    for k in announced {
+                        if !keys.contains(&k) {
+                            keys.push(k);
+                        }
+                    }
+                }
+                None => refunding.extend(entry.tx.inputs.iter().copied()),
+            }
+        }
+        let addrs: Vec<Hash32> = keys.iter().map(|k| k.address()).collect();
+        let mut pending = Vec::new();
+        if !addrs.is_empty() {
+            for (op, utxo) in self.try_utxos_for_addresses(&addrs).ok()? {
+                if utxo.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1
+                    || refunding.contains(&op)
+                    || (utxo.is_coinbase
+                        && next_height < op.height.saturating_add(self.params.coinbase_maturity))
+                {
+                    continue;
+                }
+                let Some(output) = keys.iter().find(|k| k.address() == utxo.output.addr_hash)
+                else {
+                    continue;
+                };
+                pending.push(PendingInput {
+                    outpoint: op,
+                    utxo,
+                    output: output.clone(),
+                });
+            }
+        }
+        drivechain::build_treasury_tx(
+            &self.params,
+            &base,
+            &treasury_utxo,
+            next_height,
+            &pending,
+            votes,
+        )
+    }
+
     pub fn validate_tx(
         params: &NetworkParams,
         tx: &Transaction,
@@ -2465,12 +2604,17 @@ impl ChainState {
     /// load with zero ban score. Rejected `wtxid`s and offending multisig `addr_hash`es are also
     /// cached in bounded tip-scoped sets so replays short-circuit with zero cryptographic work.
     fn check_mempool_multisig_pubkeys(tx: &Transaction) -> Result<(), ChainError> {
+        // Drivechain announcements and refunds reveal their tagged keys on purpose; they are not
+        // curves.
+        let is_announcement = drivechain::announced_keys(tx).is_some();
         for a in &tx.auth {
             if let TxAuth::Multisig { pubkeys, sigs, .. } = a {
+                let tagged_ok = is_announcement || drivechain::is_refund_spend(a);
                 for (idx, pk) in pubkeys.iter().enumerate() {
                     if sigs
                         .iter()
                         .any(|(signer_idx, _)| *signer_idx as usize == idx)
+                        || (tagged_ok && TaggedKey::is_restricted(pk))
                     {
                         continue;
                     }
@@ -2560,6 +2704,7 @@ impl ChainState {
     /// Cheap, read-only mempool preflight intended to run under a brief lock before running
     /// expensive SQIsign verification outside the lock via [`Self::verify_preverified_tx`].
     pub fn preflight_mempool_tx(&self, tx: &Transaction) -> Result<MempoolTxPreflight, ChainError> {
+        self.check_mempool_drivechain(tx)?;
         let txid = tx.txid();
         let wtxid = tx.wtxid();
         if self.rejected_nonstandard_wtxids.contains(&wtxid) {
@@ -2818,6 +2963,7 @@ impl ChainState {
 
     /// Cheap, read-only preflight for `MSG_TX_BUMP` so SQIsign verification runs outside the lock.
     pub fn preflight_rbf_bump(&self, bump: &TxBump) -> Result<RbfBumpPreflight, ChainError> {
+        self.check_mempool_drivechain(&bump.tx)?;
         if bump.shrink_proofs.len() > MAX_RBF_SHRINK_PROOFS {
             return Err(ChainError::InvalidTx(format!(
                 "too many RBF shrink proofs ({} > {MAX_RBF_SHRINK_PROOFS})",
@@ -2978,6 +3124,7 @@ impl ChainState {
         if self.dsproofs.contains_key(&proof.outpoint) {
             return Ok(None);
         }
+        self.check_mempool_drivechain(&proof.conflicting_tx)?;
         if proof.conflicting_tx.to_bytes().len() > MAX_TX_SIZE {
             return Err(ChainError::InvalidTx("dsproof tx exceeds max size".into()));
         }
@@ -3173,6 +3320,8 @@ impl ChainState {
         tx: Transaction,
         preverified: Option<PreverifiedTx>,
     ) -> Result<(Hash32, u64), ChainError> {
+        // Re-checked here under the lock: the tip (and treasury) may have moved since preflight.
+        self.check_mempool_drivechain(&tx)?;
         let txid = tx.txid();
         let wtxid = tx.wtxid();
         if let Some(existing) = self.mempool.get(&txid) {
@@ -3326,6 +3475,7 @@ impl ChainState {
         bump: TxBump,
         preverified: Option<PreverifiedRbfBump>,
     ) -> Result<(Hash32, u64, Vec<Hash32>), ChainError> {
+        self.check_mempool_drivechain(&bump.tx)?;
         if bump.shrink_proofs.len() > MAX_RBF_SHRINK_PROOFS {
             return Err(ChainError::InvalidTx(format!(
                 "too many RBF shrink proofs ({} > {MAX_RBF_SHRINK_PROOFS})",
@@ -3531,6 +3681,7 @@ impl ChainState {
         if self.dsproofs.contains_key(&proof.outpoint) {
             return Ok(false);
         }
+        self.check_mempool_drivechain(&proof.conflicting_tx)?;
         if proof.conflicting_tx.to_bytes().len() > MAX_TX_SIZE {
             return Err(ChainError::InvalidTx("dsproof tx exceeds max size".into()));
         }
@@ -3875,16 +4026,22 @@ impl ChainState {
         let active_update = if extends_tip {
             // Fast path: directly extend the active tip with zero UTXO cloning.
             let mut overlay = UtxoOverlay::new(&self.store);
-            let undo =
-                match Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay) {
-                    Ok(u) => u,
-                    Err(e) => {
-                        if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
-                            self.mark_header_invalid(hash)?;
-                        }
-                        return Err(e);
+            let prev_dc = self.drivechain_state_at(&parent.hash, height - 1)?;
+            let undo = match Self::apply_block_txs_overlay(
+                &self.params,
+                &block,
+                height,
+                &mut overlay,
+                prev_dc.as_ref(),
+            ) {
+                Ok(u) => u,
+                Err(e) => {
+                    if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
+                        self.mark_header_invalid(hash)?;
                     }
-                };
+                    return Err(e);
+                }
+            };
             if became_tip {
                 confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
                 let (utxos_removed, utxos_added) = overlay.into_diff();
@@ -3942,6 +4099,13 @@ impl ChainState {
                 None
             } else {
                 let mut overlay = UtxoOverlay::new(&self.store);
+                // Drivechain state at the fork point: the tip's when nothing rolls back, otherwise
+                // the "before" state of the lowest rolled-back block (set in the loop below).
+                let mut running_dc = if rollback_hashes.is_empty() {
+                    self.drivechain_state()
+                } else {
+                    None
+                };
                 let mut txindex_removed: Vec<Hash32> = Vec::new();
                 let mut txindex_added: Vec<(Hash32, u64, u32)> = Vec::new();
 
@@ -3955,6 +4119,7 @@ impl ChainState {
                             pruned_below: self.pruned_below_height,
                         })?;
                     overlay.rollback(&undo)?;
+                    running_dc = undo.drivechain_before.clone();
                     if became_tip {
                         let old_blk = self.store.get_block(rb_hash)?.ok_or_else(|| {
                             StorageError::Corrupt(format!(
@@ -3990,6 +4155,7 @@ impl ChainState {
                         &sblk,
                         sh,
                         &mut overlay,
+                        running_dc.as_ref(),
                     ) {
                         Ok(u) => u,
                         Err(e) => {
@@ -4007,22 +4173,27 @@ impl ChainState {
                             }
                         }
                     }
+                    running_dc = su.drivechain.clone();
                     active_height_updates.push((sh, *shash));
                     undo_entries.push((*shash, su));
                 }
 
                 // Validate & apply the incoming block itself.
-                let new_undo =
-                    match Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay)
-                    {
-                        Ok(u) => u,
-                        Err(e) => {
-                            if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
-                                self.mark_header_invalid(hash)?;
-                            }
-                            return Err(e);
+                let new_undo = match Self::apply_block_txs_overlay(
+                    &self.params,
+                    &block,
+                    height,
+                    &mut overlay,
+                    running_dc.as_ref(),
+                ) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
+                            self.mark_header_invalid(hash)?;
                         }
-                    };
+                        return Err(e);
+                    }
+                };
                 if became_tip {
                     confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
                     if self.txindex {
@@ -4138,6 +4309,7 @@ impl ChainState {
         block: &Block,
         height: u64,
         overlay: &mut UtxoOverlay<'_>,
+        prev_dc: Option<&DrivechainState>,
     ) -> Result<BlockUndo, ChainError> {
         // Validate coinbase structure first.
         let cb = &block.transactions[0];
@@ -4208,6 +4380,31 @@ impl ChainState {
                     },
                 ));
             }
+        }
+
+        // Drivechain soft-fork rules (cheap; runs before SQIsign verification).
+        if drivechain::is_active(params, height) {
+            let initial;
+            let prev = if height == params.drivechain_activation_height {
+                initial = drivechain::initial_state(params);
+                &initial
+            } else {
+                prev_dc.ok_or_else(|| {
+                    StorageError::Corrupt(format!(
+                        "missing drivechain state for parent of block at height {height}"
+                    ))
+                })?
+            };
+            let dc_txs: Vec<(usize, &Transaction, &[Utxo])> = sig_jobs
+                .iter()
+                .enumerate()
+                .map(|(i, (tx, spent))| (i + 1, *tx, spent.as_slice()))
+                .collect();
+            undo.drivechain_before = Some(prev.clone());
+            undo.drivechain = Some(
+                drivechain::apply_block(params, prev, height, &dc_txs)
+                    .map_err(ChainError::InvalidTx)?,
+            );
         }
 
         let max_reward = BLOCK_REWARD
@@ -4376,6 +4573,16 @@ impl ChainState {
         reward_version: u8,
         reward_addr: Hash32,
     ) -> Result<(Block, Hash32, u64), ChainError> {
+        self.try_build_block_template_with(reward_version, reward_addr, &TemplateOptions::default())
+    }
+
+    /// Checked template builder casting the drivechain votes in `opts`.
+    pub fn try_build_block_template_with(
+        &self,
+        reward_version: u8,
+        reward_addr: Hash32,
+        opts: &TemplateOptions,
+    ) -> Result<(Block, Hash32, u64), ChainError> {
         let parent_hash = self.tip_hash();
         let mtp = self.median_time_past(parent_hash);
         let now = now_unix_secs();
@@ -4387,7 +4594,7 @@ impl ChainState {
                 min_ts - max_allowed
             )));
         }
-        Ok(self.build_block_template_with_time(reward_version, reward_addr, now.max(min_ts)))
+        Ok(self.build_block_template_with_time(reward_version, reward_addr, now.max(min_ts), opts))
     }
 
     /// Build a candidate block template packed by highest fee-per-byte up to `MAX_BLOCK_SIZE`,
@@ -4401,7 +4608,12 @@ impl ChainState {
         let parent_hash = self.tip_hash();
         let mtp = self.median_time_past(parent_hash);
         let timestamp = now_unix_secs().max(mtp.saturating_add(1));
-        self.build_block_template_with_time(reward_version, reward_addr, timestamp)
+        self.build_block_template_with_time(
+            reward_version,
+            reward_addr,
+            timestamp,
+            &TemplateOptions::default(),
+        )
     }
 
     fn build_block_template_with_time(
@@ -4409,6 +4621,7 @@ impl ChainState {
         reward_version: u8,
         reward_addr: Hash32,
         timestamp: u64,
+        opts: &TemplateOptions,
     ) -> (Block, Hash32, u64) {
         let parent_hash = self.tip_hash();
         let next_height = self.height() + 1;
@@ -4430,8 +4643,30 @@ impl ChainState {
         // Reserve space for header (85 B) + tx_count varint (3 B) + coinbase (~60 B).
         let mut running_size = BlockHeader::BYTE_LEN + 128;
 
+        // The drivechain treasury tx goes first. Mempool txs conflicting with it can only be
+        // announcements, which are never mined (they pay plain `K`) and are skipped below.
+        if let Some(tx) = self.build_drivechain_tx(next_height, &opts.votes) {
+            let fee = Self::check_tx_without_sigs(&self.params, &tx, next_height, |op| {
+                Ok(self.store.get_utxo(op)?)
+            })
+            .map(|(fee, _)| fee);
+            match fee {
+                Ok(fee) => {
+                    running_size += tx.to_bytes().len();
+                    total_fees = fee;
+                    used_utxos.extend(tx.inputs.iter().copied());
+                    selected.push(tx);
+                }
+                Err(e) => eprintln!("[drivechain] dropping invalid treasury tx: {e}"),
+            }
+        }
+
+        let drivechain_active = drivechain::is_active(&self.params, next_height);
         for entry in candidates {
             if running_size + entry.size > MAX_BLOCK_SIZE {
+                continue;
+            }
+            if drivechain_active && entry.tx.outputs.iter().any(drivechain::pays_plain_k) {
                 continue;
             }
             if entry.tx.inputs.iter().any(|op| used_utxos.contains(op)) {

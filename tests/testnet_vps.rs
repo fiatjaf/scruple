@@ -710,6 +710,7 @@ fn continuous_miner_rpc_roundtrip_and_cli_binary() {
         poll_interval: Duration::from_millis(300),
         stats_interval: Duration::from_secs(1),
         idle: None,
+        votes: Vec::new(),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stats = run_continuous_miner(&cfg, stop).expect("run_continuous_miner failed");

@@ -1,6 +1,7 @@
 pub mod chain;
 pub mod codec;
 pub mod crypto;
+pub mod drivechain;
 pub mod ecash;
 pub mod idle;
 pub mod multisig_qr;

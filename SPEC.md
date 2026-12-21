@@ -422,3 +422,66 @@ The following rules are **local node/network policy** (not consensus-critical, s
 - **HD Encrypted Wallet Standard:**
   - 24-word BIP-39 mnemonic (from OS RNG or Bring-Your-Own-Entropy dice rolls `scruple-byoe-dice-v1`, coin flips `scruple-byoe-coins-v1`, 64-char hex `scruple-byoe-hex-v1`, or text `scruple-byoe-text-v1`) → 64-byte seed → `child_seed = BLAKE3("scruple-hd-v1" || master_seed_64 || index_u32_le)` → `ChaCha20Rng::from_seed(child_seed)` → deterministic SQIsign Round-3 Level 1 keypairs, supporting gap-limit (`DEFAULT_GAP_LIMIT = 20`) UTXO recovery across all receiving and change addresses.
   - Optional at-rest encryption using Argon2id KDF (`m=19456 KiB, t=2, p=1`) + ChaCha20-Poly1305 AEAD with atomic `0600` file writes and secret zeroization on drop, pending outgoing UTXO tracking, per-UTXO freezing (`frozen_outpoints`), address/UTXO labeling (`labels`), and exact byte-rate coin control & Send Max sweeps.
+
+---
+
+## 9. Drivechain Peg (BIP-300-Style Soft Fork, Experimental)
+
+Activated at `drivechain_activation_height` (Devnet: `1`; Mainnet/Testnet: not activated). There are `6` fixed sidechain slots, a voting period of `drivechain_period` blocks (Devnet `20`, otherwise `26,280` ≈ 3 months) and a payout threshold of `drivechain_threshold` net upvotes (Devnet `10`, otherwise `13,140`). Old nodes see ordinary `1-of-2` multisig outputs whose only signing key has a public secret.
+
+### 9.1 Keys
+
+- **Treasury key `K`:** `generate_keypair_from_seed(BLAKE3("scruple-drivechain-key-v1"))`. Anyone can sign with it.
+- **Tagged fake keys** (83 bytes, zero padded). A key is tagged only if it parses canonically: zero padding, `slot < 6`, and for `DC_W` a supported receiver version and `amount >= 1`. Anything else, including a real pubkey that happens to start with a tag, is an ordinary key.
+
+```text
+DC_W | slot u8 | receiver_version u8 | receiver_hash [32] | amount u64_le   // peg-out candidate
+DC_D | slot u8 | sidechain_dest [32]                                         // deposit
+DC_S | state_hash [32]                                                       // treasury state commitment
+```
+
+Every drivechain output pays the v2 address `1-of-N {K, X..}`, or `1-of-N {K, X.., P}` where `P` is the creator's **refund key** (any key other than `K` or a tagged key). `X..` is either a single `DC_D` (or `DC_S`) key, or the `DC_W` keys of a **bundle**: `1` to `13` distinct receivers of the same slot, one key each, whose amounts sum to at most `u64::MAX` (with `K` and `P` that fills a `15`-key multisig). The tagged keys become public when the output is spent, because multisig auth reveals all pubkeys.
+
+A bundle's receivers are approved and paid together. It is identified by `bundle_id = BLAKE3("scruple-dc-bundle-v1" || bundle)`, where `bundle = count u8 || for each receiver, sorted by (version, hash, amount): receiver_version receiver_hash amount_u64_le`.
+
+### 9.2 State
+
+```text
+State := period u64, treasury Option<OutPoint>, slots[6] := (balance u64, candidates [<= 2] (bundle, votes u32, height u64)),
+         owed [(slot, bundle)], committed Hash32
+state_hash = BLAKE3("scruple-dc-state-v2" || for each slot: balance u64_le || count u8 || for each candidate: bundle votes_u32_le height_u64_le)
+```
+
+A candidate's `height` is the height of the block that swept it. Candidates keep the order they were swept in.
+
+The state advances on every block, but the treasury only moves in treasury txs. So the treasury UTXO pays `1-of-2 {K, DC_S(committed)}`, where `committed` is the `state_hash` right after the last treasury tx. `owed` lists approved peg-outs not paid yet. Neither `owed` (always empty right after a treasury tx) nor `committed` is part of `state_hash`. Before the treasury exists, the first non-coinbase output paying the initial (empty) state's address becomes the treasury, and `committed` is that state's hash.
+
+### 9.3 Block Rules
+
+1. An input whose auth reveals a `DC_W` or `DC_D` key is valid only in the **treasury tx**, which is the tx spending the canonical treasury UTXO. There is at most one per block. The one exception is a **refund**: a `1-of-3 {K, X, P}` output may be spent anywhere if every signature is by `P`. No transaction may have an output paying the plain single-sig `v1` address of `K`.
+2. Every other input of the treasury tx must be a deposit `1-of-N {K, DC_D, [P]}` or a candidate `1-of-N {K, DC_W.., [P]}` whose `DC_W` keys form a valid bundle. The slot must be `< 6`, and each receiver must have a supported version and `amount >= 1`. A candidate output must carry at least the **proposal bond** of `10,000` grains, whatever the bundle size. Several inputs may carry the same bundle.
+3. **Rollover**, at the start of **every** block: if `period(height) = (height - activation) / period` differs from `state.period`, each slot's most-voted candidate (the earliest swept on a tie) is approved if it has `votes >= threshold` and its bundle's total `<= balance`. Each approved total is debited from its slot and the bundle appended to `owed`. Then all candidates are cleared and `state.period` is updated. Periods are fixed by height, so a block that rolls over late doesn't delay the next period.
+4. Then, if the block has a treasury tx, in order:
+   - **Votes:** each slot with live candidates gets one of abstain, down (`-1` to every candidate) or up on candidate `i` (`+1` to it, `-1` to the others). Votes floor at `0`.
+   - **Kicks:** every candidate at `0` votes with `height - candidate.height >= 10` is removed.
+   - **New candidates:** each distinct new bundle is appended to its slot with `1` vote and the current height. A bundle that is already live, or a slot that would exceed `2` candidates, makes the tx invalid. Different bundles may share receivers.
+   - **Credits:** deposit and candidate-input amounts are credited to their slot's balance. The sidechain counts the bond towards the peg-out amount, so a successful proposer gets it back and a failed one loses it to the slot.
+   - **Payouts:** `owed` is cleared.
+5. The treasury tx outputs must be exactly the receivers of every `owed` bundle (`receiver_version | receiver_hash | amount`) plus one v2 output of `old_treasury + credits - owed` grains, so it pays no fee. That output's address must equal the treasury address of the resulting state for **some** vote combination, and `committed` becomes that state's hash. Validators try every combination: `n + 2` options for a slot with `n` live candidates, `1` for an empty slot, so at most `4^6 = 4,096`.
+6. A block without a treasury tx counts as abstaining in every slot. Anything `owed` stays owed until the next treasury tx.
+7. **Kicks**, at the end of **every** block: every candidate at `0` votes with `height - candidate.height >= 10` is removed. In a block with a treasury tx this changes nothing (step 4 already kicked), and without one it drops candidates that went stale.
+
+The post-block state is stored with each block's undo record and replayed on reorgs.
+
+### 9.4 Node Policy & RPC
+
+- **Announcements:** a tx whose every auth spends a deposit or candidate output (with or without `P`) and whose only output pays plain `K`. It is consensus-invalid by both rules above and exists only to be relayed: it publishes the tagged keys, so any miner can sweep those outputs. Anyone can build one, since `K` signs. The mempool admits announcements and refunds, exempting their tagged keys from the non-signing cosigner curve check, but never puts announcements in templates. Each miner sweeps the outputs of every announced key set into its treasury tx, which conflicts with the announcement and evicts it once mined.
+- The mempool rejects every tx that spends the treasury, valid or not, and every other tx that reveals a `DC_W`/`DC_D` key or pays plain `K` (`non-standard tx:`, so not-yet-upgraded relaying peers are not banned). This applies at preflight, again at final admission under the chain lock (the treasury may have moved in between), to RBF bumps and to dsproof `conflicting_tx`. Each miner builds its own treasury tx in `build_block_template`, signing every `K` auth.
+- `drivechain_info`: params, the current state (with `owed` payouts and the `committed_state_hash` the treasury pays to), the treasury (or bootstrap) address and the registered requests. Each candidate and owed payout is shown as `{bundle: id, amount: total, receivers: [{receiver, amount}]}`.
+- A miner never sweeps an output that a mempool tx other than an announcement is spending, so a pending refund wins over the sweep.
+- `drivechain_deposit {slot, dest, refund_key?}` / `drivechain_propose {slot, receivers: [{receiver, amount}], refund_key?}`: register the tagged output with the local miner and return its address and `fake_keys` (propose also returns the `bundle`) to fund with any wallet.
+- `drivechain_announce {fake_keys?, refund_key?}`: builds, admits and relays an announcement spending every confirmed output paying the output with all the given keys (default: every output registered here) to plain `K` at the minimum relay fee. Each announced output must cover the `5,000`-grain dust floor plus that fee.
+- **Votes are template parameters**, not node state: `get_block_template` (and `mine`) take `votes: [{slot, vote: "abstain"|"down"|"up", bundle?, candidate?}]`, and the treasury tx of that template casts them. `up` names the candidate by its `bundle` id (abstaining while no such candidate is live) or by its current `candidate` index. Slots not listed abstain. The response echoes the votes.
+- Each miner sweeps a `DC_W` only if its slot has room after this block's votes and kicks, and only if the output carries the bond. Other proposals stay unswept, and their announcements wait in the mempool.
+- CLI: `scruple drivechain info | deposit --slot N --dest HEX | propose --slot N --pay ADDR:GRAINS... | announce [--key HEX... [--refund-key HEX]] | refund --key HEX... [--to ADDR]` (`--pay` and `--key` repeat, once per bundle receiver). Solo miners vote with `scruple mine --vote SLOT:up:BUNDLE_ID | SLOT:down | SLOT:abstain` (repeatable). `deposit` and `propose` take a fresh refund key from `--wallet` unless `--no-refund` is passed. `refund` signs with whichever wallet key is the refund key of unswept outputs paying those fake keys.
+

@@ -199,6 +199,12 @@ pub struct NetworkParams {
     pub default_rpc_port: u16,
     /// Built-in DNS seed endpoints (`host:port`) resolved on startup when DNS seeding is enabled.
     pub default_dns_seeds: &'static [&'static str],
+    /// First height enforcing the drivechain soft fork (`u64::MAX` = not activated).
+    pub drivechain_activation_height: u64,
+    /// Drivechain voting period in blocks; candidates reset and approved peg-outs pay at its end.
+    pub drivechain_period: u64,
+    /// Net upvotes a peg-out candidate needs within one period to be paid.
+    pub drivechain_threshold: u32,
 }
 
 impl NetworkParams {
@@ -217,6 +223,9 @@ impl NetworkParams {
                 default_p2p_port: 18333,
                 default_rpc_port: 18332,
                 default_dns_seeds: MAINNET_DNS_SEEDS,
+                drivechain_activation_height: u64::MAX,
+                drivechain_period: 26_280, // ~3 months of 5-minute blocks
+                drivechain_threshold: 13_140,
             },
             Network::Testnet => Self {
                 network,
@@ -231,6 +240,9 @@ impl NetworkParams {
                 default_p2p_port: 28333,
                 default_rpc_port: 28332,
                 default_dns_seeds: TESTNET_DNS_SEEDS,
+                drivechain_activation_height: u64::MAX,
+                drivechain_period: 26_280,
+                drivechain_threshold: 13_140,
             },
             Network::Devnet => Self {
                 network,
@@ -245,6 +257,9 @@ impl NetworkParams {
                 default_p2p_port: 18333,
                 default_rpc_port: 18332,
                 default_dns_seeds: &[],
+                drivechain_activation_height: 1,
+                drivechain_period: 20,
+                drivechain_threshold: 10,
             },
         }
     }

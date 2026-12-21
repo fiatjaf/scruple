@@ -26,7 +26,7 @@ use scruple::rpc::{
     start_rpc_with_token, write_rpc_cookie_file, ChainInfo, ContinuousMineConfig, ResolvedRpcAuth,
     RpcCallError, SpendableUtxo, MAX_ADDR_HASH_FILTER, RPC_COOKIE_FILENAME, RPC_TOKEN_ENV,
 };
-use scruple::types::{OutPoint, Transaction};
+use scruple::types::{OutPoint, Output, Transaction};
 use scruple::wallet::{
     entropy_from_coin_flips, entropy_from_dice_rolls, entropy_from_hex, entropy_from_text,
     estimate_coin_entropy_bits, estimate_dice_entropy_bits, MultisigDescriptor, PartialTx, Wallet,
@@ -182,6 +182,22 @@ enum Commands {
         #[arg(long, alias = "rpc-cookie")]
         cookie: Option<String>,
     },
+    /// Drivechain peg (BIP-300-style): treasury status, deposits, peg-out proposals, miner votes
+    Drivechain {
+        /// Optional network preset for default RPC port (`testnet` -> 28332, `mainnet`/`devnet` -> 18332)
+        #[arg(long, global = true)]
+        network: Option<Network>,
+        #[arg(long, global = true)]
+        rpc: Option<String>,
+        /// Node data directory (reads <data-dir>/.cookie automatically)
+        #[arg(long, global = true, default_value = "./data")]
+        data_dir: PathBuf,
+        /// Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
+        #[arg(long, global = true, alias = "rpc-cookie")]
+        cookie: Option<String>,
+        #[command(subcommand)]
+        action: DrivechainAction,
+    },
     /// Mine RandomX blocks on a running node (multi-threaded, Light or 2 GB Full-Memory mode)
     #[command(
         group(
@@ -235,6 +251,9 @@ enum Commands {
         /// Connect to an external `scruple-pool-v1` mining pool WebSocket URL (`ws://` or `wss://`) instead of local node RPC
         #[arg(long)]
         pool: Option<String>,
+        /// Drivechain vote cast in every mined block, repeatable: `SLOT:down`, `SLOT:abstain` or `SLOT:up:BUNDLE_ID` (slots not listed abstain; ignored with --pool)
+        #[arg(long = "vote", value_parser = parse_vote_spec)]
+        votes: Vec<serde_json::Value>,
         /// Worker name reported to the mining pool when `--pool` is enabled
         #[arg(long, default_value = "default")]
         worker: String,
@@ -361,6 +380,86 @@ enum ByoeStdinKind {
     Coins,
     Hex,
     Text,
+}
+
+/// The wallet holding a drivechain request's refund key.
+#[derive(clap::Args)]
+struct DrivechainWallet {
+    #[arg(long, default_value = "./wallet.json")]
+    wallet: PathBuf,
+    /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+    #[arg(long)]
+    passphrase: Option<String>,
+}
+
+impl DrivechainWallet {
+    /// A fresh receiving key of the wallet, saved, as the refund key of a new request.
+    fn fresh_refund_key(self) -> Result<String, String> {
+        let (mut w, _, pass) = load_existing_wallet(&self.wallet, self.passphrase)?;
+        let rec = w.new_address();
+        w.save_with_passphrase(&self.wallet, pass_str(&pass))
+            .map_err(|e| e.to_string())?;
+        Ok(rec.pubkey_hex.clone())
+    }
+}
+
+#[derive(Subcommand)]
+enum DrivechainAction {
+    /// Show the treasury, per-slot balances, live peg-out candidates and this node's votes
+    Info,
+    /// Get the address that deposits into a sidechain slot (fund it with `scruple send`)
+    Deposit {
+        /// Sidechain slot (0-5)
+        #[arg(long)]
+        slot: u8,
+        /// 64-char hex sidechain destination the deposit is credited to
+        #[arg(long)]
+        dest: String,
+        /// Don't let a wallet key take the deposit back before it is swept
+        #[arg(long)]
+        no_refund: bool,
+        #[command(flatten)]
+        wallet: DrivechainWallet,
+    },
+    /// Get the address that proposes a peg-out bundle from a slot (fund it with `scruple send`)
+    Propose {
+        /// Sidechain slot (0-5)
+        #[arg(long)]
+        slot: u8,
+        /// A receiver of the bundle as `ADDRESS:GRAINS`, repeatable (up to 13); the whole bundle
+        /// is voted on and paid together
+        #[arg(long = "pay", required = true, value_parser = parse_pay_spec)]
+        receivers: Vec<serde_json::Value>,
+        /// Don't let a wallet key take the bond back before it is swept
+        #[arg(long)]
+        no_refund: bool,
+        #[command(flatten)]
+        wallet: DrivechainWallet,
+    },
+    /// Announce funded deposits/proposals so every miner can sweep them, not only this node's
+    Announce {
+        /// Fake key hex printed by `deposit`/`propose`, repeated for every key of a bundle
+        /// (default: every request registered here)
+        #[arg(long)]
+        key: Vec<String>,
+        /// Refund key hex printed by `deposit`/`propose`, if it has one
+        #[arg(long, requires = "key")]
+        refund_key: Option<String>,
+    },
+    /// Take back a deposit/proposal output that no treasury tx has swept yet
+    Refund {
+        /// Fake key hex printed by `deposit`/`propose`, repeated for every key of a bundle
+        #[arg(long, required = true)]
+        key: Vec<String>,
+        /// Address to pay (default: a fresh wallet address)
+        #[arg(long)]
+        to: Option<String>,
+        /// Fee rate in grains per serialized byte
+        #[arg(long, default_value_t = MIN_RELAY_FEE_PER_BYTE)]
+        fee_rate: u64,
+        #[command(flatten)]
+        wallet: DrivechainWallet,
+    },
 }
 
 #[derive(Subcommand)]
@@ -787,6 +886,190 @@ fn parse_outpoint_arg(input: &str) -> Result<OutPoint, String> {
 fn resolve_rpc_auth(cookie_arg: Option<&str>, data_dir: &Path) -> Result<ResolvedRpcAuth, String> {
     let env_token = std::env::var(RPC_TOKEN_ENV).ok();
     resolve_rpc_client_auth(cookie_arg, env_token.as_deref(), data_dir)
+}
+
+fn print_drivechain_keys(v: &serde_json::Value) {
+    for k in v["fake_keys"].as_array().into_iter().flatten() {
+        println!("fake key:   {}", k.as_str().unwrap_or_default());
+    }
+    match v["refund_key"].as_str() {
+        Some(r) => {
+            println!("refund key: {r}");
+            println!(
+                "Until it is swept, `scruple drivechain refund --key <fake key>...` (every fake key) takes it back."
+            );
+        }
+        None => println!("No refund key: once funded, only a treasury tx can spend it."),
+    }
+}
+
+/// Build the wallet's refund of every unswept output paying `fake_keys` with one of its keys as
+/// the refund key.
+fn build_drivechain_refund(
+    rpc: &str,
+    cookie: &str,
+    fake_keys: &[String],
+    to: Option<String>,
+    fee_rate: u64,
+    wallet: DrivechainWallet,
+) -> Result<Transaction, String> {
+    use scruple::drivechain::{build_refund, TaggedKey, TaggedOutput};
+    const ERR: &str = "--key must be the deposit key or the peg-out bundle keys of one output";
+    let keys = fake_keys
+        .iter()
+        .map(|h| {
+            hex::decode(h)
+                .ok()
+                .and_then(|b| <[u8; 83]>::try_from(b).ok())
+                .and_then(|k| TaggedKey::parse(&k))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(ERR)?;
+    let key = TaggedOutput::new(keys, None)
+        .filter(TaggedOutput::is_restricted)
+        .ok_or(ERR)?;
+    let (mut w, _, pass) = load_existing_wallet(&wallet.wallet, wallet.passphrase)?;
+    let mut secrets = Vec::new();
+    let mut outputs = Vec::new();
+    for rec in &w.keys {
+        let pk = rec.pubkey_bytes().map_err(|e| e.to_string())?;
+        let sk = Zeroizing::new(rec.secret_key_bytes().map_err(|e| e.to_string())?);
+        let mut o = key.clone();
+        o.refund = Some(pk);
+        outputs.push(o);
+        secrets.push((pk, sk));
+    }
+    let hashes: Vec<String> = outputs.iter().map(|o| hex::encode(o.address())).collect();
+    let inputs: Vec<_> = rpc_fetch_utxos_chunked(rpc, cookie, &hashes)?
+        .into_iter()
+        .filter(|u| u.mature)
+        .filter_map(|u| {
+            let o = outputs
+                .iter()
+                .find(|o| o.address() == u.utxo.output.addr_hash)?;
+            Some((u.outpoint, u.utxo, o.clone()))
+        })
+        .collect();
+    if inputs.is_empty() {
+        return Err(
+            "no unswept output pays these fake keys with a refund key from this wallet".into(),
+        );
+    }
+    let to = match to {
+        Some(a) => {
+            let (ver, hash) = parse_address(&a)?;
+            Output::new(ver, hash, 0)
+        }
+        None => {
+            let rec = w.new_address();
+            w.save_with_passphrase(&wallet.wallet, pass_str(&pass))
+                .map_err(|e| e.to_string())?;
+            Output::new_v1(rec.addr_hash().map_err(|e| e.to_string())?, 0)
+        }
+    };
+    build_refund(&inputs, &secrets, to, fee_rate)
+        .ok_or_else(|| "the outputs don't cover the dust floor plus the fee".into())
+}
+
+/// Parse a `--vote` spec into a `get_block_template` vote: `SLOT:down`, `SLOT:abstain` or
+/// `SLOT:up:BUNDLE_ID`.
+fn parse_vote_spec(spec: &str) -> Result<serde_json::Value, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    let slot: u8 = parts[0]
+        .parse()
+        .map_err(|_| format!("bad slot in vote {spec:?}"))?;
+    match parts[1..] {
+        ["down"] | ["abstain"] => Ok(serde_json::json!({ "slot": slot, "vote": parts[1] })),
+        ["up", bundle] => Ok(serde_json::json!({ "slot": slot, "vote": "up", "bundle": bundle })),
+        _ => Err(format!(
+            "vote {spec:?} must be SLOT:down, SLOT:abstain or SLOT:up:BUNDLE_ID"
+        )),
+    }
+}
+
+/// Parse a `--pay ADDRESS:GRAINS` peg-out receiver.
+fn parse_pay_spec(spec: &str) -> Result<serde_json::Value, String> {
+    // The address may itself contain a ':' (legacy `xsl1:<hex>` addresses).
+    let (receiver, amount) = spec
+        .rsplit_once(':')
+        .ok_or_else(|| format!("receiver {spec:?} must be ADDRESS:GRAINS"))?;
+    let amount: u64 = amount
+        .parse()
+        .map_err(|_| format!("bad amount in receiver {spec:?}"))?;
+    Ok(serde_json::json!({ "receiver": receiver, "amount": amount }))
+}
+
+/// Print a bundle from `drivechain_info`, indented, after a header line.
+fn print_drivechain_bundle(header: &str, b: &serde_json::Value) {
+    println!(
+        "{header}: bundle {} paying {} grains",
+        b["bundle"].as_str().unwrap_or_default(),
+        b["amount"]
+    );
+    for r in b["receivers"].as_array().into_iter().flatten() {
+        println!(
+            "      {} grains -> {}",
+            r["amount"],
+            r["receiver"].as_str().unwrap_or_default()
+        );
+    }
+}
+
+fn print_drivechain_info(v: &serde_json::Value) {
+    let s = |k: &str| match &v[k] {
+        serde_json::Value::Null => "-".to_string(),
+        serde_json::Value::String(x) => x.clone(),
+        x => x.to_string(),
+    };
+    println!("active:            {}", s("active"));
+    println!("activation_height: {}", s("activation_height"));
+    println!(
+        "period:            {} (next block in period {}, {} blocks each, threshold {})",
+        s("period"),
+        s("next_block_period"),
+        s("period_blocks"),
+        s("threshold")
+    );
+    if v["active"] != serde_json::Value::Bool(true) {
+        println!("treasury:          not active yet");
+    } else if v["bootstrap_address"].is_string() {
+        println!(
+            "treasury:          not bootstrapped; pay {} to create it",
+            s("bootstrap_address")
+        );
+    } else {
+        println!(
+            "treasury:          {} grains at {}",
+            s("treasury_amount"),
+            s("treasury_outpoint")
+        );
+        println!("treasury address:  {}", s("treasury_address"));
+        println!("state hash:        {}", s("state_hash"));
+    }
+    for o in v["owed"].as_array().into_iter().flatten() {
+        print_drivechain_bundle(
+            &format!("owed (slot {}, paid by the next treasury tx)", o["slot"]),
+            o,
+        );
+    }
+    for slot in v["slots"].as_array().into_iter().flatten() {
+        println!("slot {}: balance {} grains", slot["slot"], slot["balance"]);
+        for cand in slot["candidates"].as_array().into_iter().flatten() {
+            print_drivechain_bundle(
+                &format!(
+                    "  candidate {} ({} votes, since height {})",
+                    cand["index"], cand["votes"], cand["height"]
+                ),
+                cand,
+            );
+        }
+    }
+    for r in v["pending_requests"].as_array().into_iter().flatten() {
+        println!(
+            "pending request:   {}",
+            r["address"].as_str().unwrap_or_default()
+        );
+    }
 }
 
 fn resolve_rpc_cookie(cookie_arg: Option<&str>, data_dir: &Path) -> Result<String, String> {
@@ -1554,6 +1837,9 @@ fn path_slots(cmd: &mut Commands) -> (Option<Network>, Option<&mut PathBuf>, Wal
         } => (Some(*network), Some(data_dir), W::None),
         Commands::Genesis { .. } => (None, None, W::None),
         Commands::Info {
+            network, data_dir, ..
+        } => (*network, Some(data_dir), W::None),
+        Commands::Drivechain {
             network, data_dir, ..
         } => (*network, Some(data_dir), W::None),
         Commands::Mine {
@@ -2556,6 +2842,116 @@ fn run() -> Result<(), String> {
                 );
             }
         }
+        Commands::Drivechain {
+            network,
+            rpc,
+            data_dir,
+            cookie,
+            action,
+        } => {
+            let rpc = resolve_client_rpc_addr(rpc, network);
+            let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
+            let call = |method: &str, params: serde_json::Value| {
+                call_rpc(&rpc, method, params, Some(&rpc_cookie))
+            };
+            match action {
+                DrivechainAction::Info => {
+                    print_drivechain_info(&call("drivechain_info", serde_json::json!({}))?)
+                }
+                DrivechainAction::Deposit {
+                    slot,
+                    dest,
+                    no_refund,
+                    wallet,
+                } => {
+                    let refund_key = (!no_refund)
+                        .then(|| wallet.fresh_refund_key())
+                        .transpose()?;
+                    let v = call(
+                        "drivechain_deposit",
+                        serde_json::json!({ "slot": slot, "dest": dest, "refund_key": refund_key }),
+                    )?;
+                    println!(
+                        "deposit address: {}",
+                        v["address"].as_str().unwrap_or_default()
+                    );
+                    print_drivechain_keys(&v);
+                    println!(
+                        "Send the deposit amount to this address (`scruple send`); this node's miner sweeps it into slot {slot} once confirmed."
+                    );
+                    println!(
+                        "Once confirmed, run `scruple drivechain announce` so any miner can sweep it."
+                    );
+                }
+                DrivechainAction::Propose {
+                    slot,
+                    receivers,
+                    no_refund,
+                    wallet,
+                } => {
+                    let refund_key = (!no_refund)
+                        .then(|| wallet.fresh_refund_key())
+                        .transpose()?;
+                    let v = call(
+                        "drivechain_propose",
+                        serde_json::json!({
+                            "slot": slot,
+                            "receivers": receivers,
+                            "refund_key": refund_key,
+                        }),
+                    )?;
+                    println!(
+                        "proposal address: {}",
+                        v["address"].as_str().unwrap_or_default()
+                    );
+                    print_drivechain_bundle("proposal", &v["bundle"]);
+                    print_drivechain_keys(&v);
+                    println!(
+                        "Send the {} grain bond to this address (`scruple send`). It goes to slot {slot}'s balance when the proposal is included; the sidechain counts it towards the peg-out amount, so only a failed proposal loses it.",
+                        scruple::drivechain::PROPOSAL_BOND
+                    );
+                    println!(
+                        "Once confirmed, run `scruple drivechain announce` so any miner can sweep it."
+                    );
+                }
+                DrivechainAction::Announce { key, refund_key } => {
+                    let params = if key.is_empty() {
+                        serde_json::json!({})
+                    } else {
+                        serde_json::json!({ "fake_keys": key, "refund_key": refund_key })
+                    };
+                    let v = call("drivechain_announce", params)?;
+                    println!(
+                        "announcement tx: {}",
+                        v["txid"].as_str().unwrap_or_default()
+                    );
+                    for keys in v["announced"].as_array().into_iter().flatten() {
+                        println!("announced output:");
+                        for k in keys.as_array().into_iter().flatten() {
+                            println!("  fake key:      {}", k.as_str().unwrap_or_default());
+                        }
+                    }
+                }
+                DrivechainAction::Refund {
+                    key,
+                    to,
+                    fee_rate,
+                    wallet,
+                } => {
+                    let tx =
+                        build_drivechain_refund(&rpc, &rpc_cookie, &key, to, fee_rate, wallet)?;
+                    let v = call(
+                        "submit_tx",
+                        serde_json::json!({ "tx_hex": hex::encode(tx.to_bytes()) }),
+                    )?;
+                    println!(
+                        "refund tx: {} ({} grains)",
+                        v["txid"].as_str().unwrap_or_default(),
+                        tx.outputs[0].amount
+                    );
+                }
+            }
+        }
         Commands::Mine {
             network,
             rpc,
@@ -2570,6 +2966,7 @@ fn run() -> Result<(), String> {
             blocks,
             continuous,
             pool,
+            votes,
             worker,
             threads,
             full_mem,
@@ -2824,6 +3221,7 @@ fn run() -> Result<(), String> {
                     poll_interval: Duration::from_secs(2),
                     stats_interval: Duration::from_secs(5),
                     idle: idle_cfg,
+                    votes: votes.clone(),
                 };
                 let res = run_continuous_miner_with_payout(&cfg, stop, |accepted_h, used_addr| {
                     let Some(mw) = mining_wallet.as_mut() else {
@@ -2880,6 +3278,7 @@ fn run() -> Result<(), String> {
                                 "blocks": 1,
                                 "threads": thread_count,
                                 "full_mem": full_mem,
+                                "votes": &votes,
                             }),
                             Some(&rpc_cookie),
                             None,
@@ -2918,6 +3317,7 @@ fn run() -> Result<(), String> {
                             "blocks": target_blocks,
                             "threads": thread_count,
                             "full_mem": full_mem,
+                            "votes": &votes,
                         }),
                         Some(&rpc_cookie),
                         None,
