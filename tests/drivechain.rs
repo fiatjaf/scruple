@@ -95,6 +95,7 @@ fn up(receiver: &Output) -> LocalVote {
 fn template(chain: &ChainState, version: u8, addr: Hash32) -> (Block, Hash32, u64) {
     let opts = TemplateOptions {
         votes: VOTES.with(|v| v.borrow().clone()),
+        merge_mine: None,
     };
     chain
         .try_build_block_template_with(version, addr, &opts)

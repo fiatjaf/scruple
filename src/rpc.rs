@@ -18,6 +18,7 @@ use crate::crypto::{
     parse_address_with_network, validate_public_key_curve, Hash32, PK_LEN,
 };
 use crate::drivechain::{self, Bundle, LocalVote, TaggedKey, TaggedOutput, SLOTS};
+use crate::mergemine::{self, MergeMineCommitment};
 use crate::p2p::{NodeContext, MAX_TX_BUMP_LEN};
 use crate::params::{
     NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, BLOCK_REWARD, BLOCK_VERSION, DUST_FLOOR,
@@ -1635,11 +1636,14 @@ fn parse_drivechain_slot(params: &serde_json::Value) -> Result<u8, String> {
     }
 }
 
-/// Parse a template request's optional `votes` param:
+/// Parse a template request's optional `votes` and `merge_mine` params:
 ///
 /// - `votes`: `[{slot, vote: "up"|"down"|"abstain", bundle?, candidate?}]`. `up` names the
 ///   candidate by its `bundle` id (it abstains while no such candidate is live), or by its current
 ///   `candidate` index. Slots not listed abstain.
+/// - `merge_mine`: `{miner_pk, aux: [{chain_id, block_hash}] | aux_root, amount?}`. The coinbase
+///   then pays `amount` grains (or everything, if omitted) to `1-of-2 {miner_pk, DC_M(aux_root)}`
+///   and the rest to the reward address.
 ///
 /// Returns the options and a JSON summary for the response.
 fn parse_template_options(
@@ -1691,6 +1695,67 @@ fn parse_template_options(
                 })
                 .collect(),
         );
+    }
+    if let Some(mm) = params.get("merge_mine").filter(|v| !v.is_null()) {
+        let hash32 = |v: &serde_json::Value, what: &str| -> Result<Hash32, String> {
+            v.as_str()
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| format!("'{what}' must be 64 hex chars"))
+        };
+        let miner_pk: [u8; PK_LEN] = mm
+            .get("miner_pk")
+            .and_then(|v| v.as_str())
+            .and_then(|h| hex::decode(h).ok())
+            .and_then(|b| b.try_into().ok())
+            .ok_or("'miner_pk' must be a 166-char hex SQIsign public key")?;
+        validate_public_key_curve(&miner_pk)
+            .map_err(|_| "'miner_pk' is not a valid SQIsign key")?;
+        let aux_root = match (mm.get("aux").filter(|v| !v.is_null()), mm.get("aux_root")) {
+            (Some(aux), _) => {
+                let aux = aux
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .ok_or("'aux' must be a non-empty array")?;
+                let mut leaves = Vec::with_capacity(aux.len());
+                for a in aux {
+                    let chain_id = hash32(&a["chain_id"], "chain_id")?;
+                    leaves.push(mergemine::aux_leaf(
+                        &chain_id,
+                        &hash32(&a["block_hash"], "block_hash")?,
+                    ));
+                }
+                summary.insert(
+                    "aux_leaves".into(),
+                    leaves.iter().map(hex::encode).collect::<Vec<_>>().into(),
+                );
+                mergemine::aux_root(&leaves)
+            }
+            (None, Some(root)) => hash32(root, "aux_root")?,
+            (None, None) => return Err("'merge_mine' needs 'aux' or 'aux_root'".into()),
+        };
+        let amount = match mm.get("amount").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => match v.as_u64() {
+                Some(a) if a >= DUST_FLOOR => Some(a),
+                _ => {
+                    return Err(format!(
+                        "'amount' must be at least the dust floor ({DUST_FLOOR})"
+                    ))
+                }
+            },
+        };
+        let commit = MergeMineCommitment {
+            miner_pk,
+            aux_root,
+            amount,
+        };
+        summary.insert("aux_root".into(), hex::encode(aux_root).into());
+        summary.insert(
+            "commitment_address".into(),
+            format_address_bech32m(net, ADDR_VERSION_MULTISIG_SQISIGN_L1, &commit.address()).into(),
+        );
+        opts.merge_mine = Some(commit);
     }
     Ok((opts, serde_json::Value::Object(summary)))
 }
@@ -3597,8 +3662,12 @@ mod tests {
     }
 
     #[test]
-    fn get_block_template_votes_param() {
-        let dir = temp_dir("gbt_votes");
+    fn get_block_template_merge_mine_and_votes_params() {
+        use crate::crypto::{generate_keypair_from_seed, parse_address};
+        use crate::mergemine::{aux_leaf, aux_root, commitment_address, AuxProof};
+        use crate::params::BLOCK_REWARD;
+
+        let dir = temp_dir("gbt_mm");
         let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
         let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
         let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
@@ -3606,7 +3675,63 @@ mod tests {
         let gbt = |params: serde_json::Value| {
             call_rpc(&addr_str, "get_block_template", params, Some(&cookie))
         };
-        let reward_addr = format!("xsl1:{}", hex::encode([0x42u8; 32]));
+        let reward = [0x42u8; 32];
+        let reward_addr = format!("xsl1:{}", hex::encode(reward));
+        let (pk, _) = generate_keypair_from_seed([0x46; 32]);
+        let pk_hex = hex::encode(pk);
+
+        // Two aux chains, split coinbase: leaves in `aux` order, root and address reported.
+        let ids = [[1u8; 32], [2u8; 32]];
+        let hashes = [[11u8; 32], [12u8; 32]];
+        let tpl = gbt(serde_json::json!({
+            "address": reward_addr,
+            "merge_mine": {
+                "miner_pk": pk_hex,
+                "aux": [
+                    { "chain_id": hex::encode(ids[0]), "block_hash": hex::encode(hashes[0]) },
+                    { "chain_id": hex::encode(ids[1]), "block_hash": hex::encode(hashes[1]) },
+                ],
+                "amount": 5_000,
+            },
+        }))
+        .unwrap();
+        let leaves = vec![aux_leaf(&ids[0], &hashes[0]), aux_leaf(&ids[1], &hashes[1])];
+        let root = aux_root(&leaves);
+        let commit = commitment_address(&pk, &root);
+        assert_eq!(tpl["aux_root"], hex::encode(root));
+        assert_eq!(
+            tpl["aux_leaves"],
+            serde_json::json!([hex::encode(leaves[0]), hex::encode(leaves[1])])
+        );
+        let (ver, hash) = parse_address(tpl["commitment_address"].as_str().unwrap()).unwrap();
+        assert_eq!((ver, hash), (ADDR_VERSION_MULTISIG_SQISIGN_L1, commit));
+        let block =
+            Block::from_bytes(&hex::decode(tpl["block_hex"].as_str().unwrap()).unwrap()).unwrap();
+        let mut expected = vec![
+            Output::new_v2(commit, 5_000),
+            Output::new_v1(reward, BLOCK_REWARD - 5_000),
+        ];
+        expected.sort();
+        assert_eq!(block.transactions[0].outputs, expected);
+        for (i, (id, h)) in ids.iter().zip(&hashes).enumerate() {
+            AuxProof::build(&block, 1, pk, &leaves, i)
+                .verify_commitment(id, h)
+                .unwrap();
+        }
+
+        // `aux_root` directly, no amount: the whole reward goes to the commitment output.
+        let tpl = gbt(serde_json::json!({
+            "address": reward_addr,
+            "merge_mine": { "miner_pk": pk_hex, "aux_root": hex::encode(root) },
+        }))
+        .unwrap();
+        let block =
+            Block::from_bytes(&hex::decode(tpl["block_hex"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(
+            block.transactions[0].outputs,
+            vec![Output::new_v2(commit, BLOCK_REWARD)]
+        );
+        assert!(tpl.get("aux_leaves").is_none());
 
         // Votes are echoed per slot, unlisted slots abstaining.
         let bundle = hex::encode([0x43u8; 32]);
@@ -3630,6 +3755,20 @@ mod tests {
             .is_none());
 
         // Bad params are rejected, not ignored.
+        let bad = [
+            serde_json::json!({ "miner_pk": pk_hex, "aux_root": hex::encode(root), "amount": 100 }),
+            serde_json::json!({ "miner_pk": hex::encode([0x55u8; 83]), "aux_root": hex::encode(root) }),
+            serde_json::json!({ "miner_pk": "abcd", "aux_root": hex::encode(root) }),
+            serde_json::json!({ "miner_pk": pk_hex }),
+            serde_json::json!({ "miner_pk": pk_hex, "aux": [] }),
+            serde_json::json!({ "miner_pk": pk_hex, "aux": [{ "chain_id": "00", "block_hash": "00" }] }),
+        ];
+        for mm in bad {
+            assert!(
+                gbt(serde_json::json!({ "address": reward_addr, "merge_mine": mm })).is_err(),
+                "accepted {mm}"
+            );
+        }
         let bad_votes = [
             serde_json::json!([{ "slot": 6, "vote": "down" }]),
             serde_json::json!([{ "slot": 1, "vote": "down" }, { "slot": 1, "vote": "abstain" }]),

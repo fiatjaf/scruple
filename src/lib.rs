@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod drivechain;
 pub mod ecash;
 pub mod idle;
+pub mod mergemine;
 pub mod multisig_qr;
 pub mod p2p;
 pub mod params;

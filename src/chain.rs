@@ -16,6 +16,7 @@ use crate::crypto::{
 use crate::drivechain::{
     self, DrivechainState, LocalVote, PendingInput, TaggedKey, TaggedOutput, SLOTS,
 };
+use crate::mergemine::MergeMineCommitment;
 use crate::params::{
     is_supported_addr_version, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1,
     ADDR_VERSION_SQISIGN_L1, BLOCK_REWARD, BLOCK_VERSION, CONSENSUS_MIN_OUTPUT,
@@ -476,6 +477,8 @@ pub struct ChainState {
 pub struct TemplateOptions {
     /// Votes on each drivechain slot's live peg-out candidates, cast in the treasury tx.
     pub votes: [LocalVote; SLOTS],
+    /// Merge-mining commitment carried by the coinbase.
+    pub merge_mine: Option<MergeMineCommitment>,
 }
 
 impl ChainState {
@@ -2604,8 +2607,8 @@ impl ChainState {
     /// load with zero ban score. Rejected `wtxid`s and offending multisig `addr_hash`es are also
     /// cached in bounded tip-scoped sets so replays short-circuit with zero cryptographic work.
     fn check_mempool_multisig_pubkeys(tx: &Transaction) -> Result<(), ChainError> {
-        // Drivechain announcements and refunds reveal their tagged keys on purpose; they are not
-        // curves.
+        // Drivechain announcements and refunds reveal their tagged keys on purpose, and so does
+        // a merge-miner spending its reward (`DC_M`); they are not curves.
         let is_announcement = drivechain::announced_keys(tx).is_some();
         for a in &tx.auth {
             if let TxAuth::Multisig { pubkeys, sigs, .. } = a {
@@ -2615,6 +2618,7 @@ impl ChainState {
                         .iter()
                         .any(|(signer_idx, _)| *signer_idx as usize == idx)
                         || (tagged_ok && TaggedKey::is_restricted(pk))
+                        || crate::mergemine::parse_commitment_key(pk).is_some()
                     {
                         continue;
                     }
@@ -4576,7 +4580,8 @@ impl ChainState {
         self.try_build_block_template_with(reward_version, reward_addr, &TemplateOptions::default())
     }
 
-    /// Checked template builder casting the drivechain votes in `opts`.
+    /// Checked template builder casting the drivechain votes and carrying the merge-mining
+    /// commitment in `opts`.
     pub fn try_build_block_template_with(
         &self,
         reward_version: u8,
@@ -4689,12 +4694,19 @@ impl ChainState {
             selected.push(entry.tx.clone());
         }
 
-        let coinbase = Transaction::new_coinbase_to(
+        let mut coinbase = Transaction::new_coinbase_to(
             next_height,
             reward_version,
             reward_addr,
             BLOCK_REWARD + total_fees,
         );
+        if let Some(mm) = &opts.merge_mine {
+            coinbase.outputs = mm.coinbase_outputs(&Output::new(
+                reward_version,
+                reward_addr,
+                BLOCK_REWARD + total_fees,
+            ));
+        }
         let mut transactions = Vec::with_capacity(1 + selected.len());
         transactions.push(coinbase);
         transactions.extend(selected);

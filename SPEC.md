@@ -485,3 +485,8 @@ The post-block state is stored with each block's undo record and replayed on reo
 - Each miner sweeps a `DC_W` only if its slot has room after this block's votes and kicks, and only if the output carries the bond. Other proposals stay unswept, and their announcements wait in the mempool.
 - CLI: `scruple drivechain info | deposit --slot N --dest HEX | propose --slot N --pay ADDR:GRAINS... | announce [--key HEX... [--refund-key HEX]] | refund --key HEX... [--to ADDR]` (`--pay` and `--key` repeat, once per bundle receiver). Solo miners vote with `scruple mine --vote SLOT:up:BUNDLE_ID | SLOT:down | SLOT:abstain` (repeatable). `deposit` and `propose` take a fresh refund key from `--wallet` unless `--no-refund` is passed. `refund` signs with whichever wallet key is the refund key of unswept outputs paying those fake keys.
 
+---
+
+## 10. Merge-Mining (Policy Only)
+
+Other chains may accept scruple RandomX work by committing to their blocks in the coinbase: the reward pays the v2 address `1-of-2 {P, DC_M(aux_root)}`, where `DC_M(aux_root) = "DC_M" | aux_root [32] | 0-pad` is a fake key. No consensus rule involves it. The mempool exempts canonical `DC_M` keys from the non-signing cosigner curve check, so the miner can spend such a reward with `P`. See `MERGE_MINING.md` for the commitment, the `AuxProof` format and verification.
