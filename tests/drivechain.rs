@@ -6,7 +6,7 @@ use std::cell::RefCell;
 
 use scruple::chain::{now_unix_secs, ChainError, ChainState, TemplateOptions};
 use scruple::crypto::{address_hash_from_pubkey, generate_keypair_from_seed, sign_message, Hash32};
-use scruple::drivechain::{Bundle, LocalVote, TaggedKey, TaggedOutput, SLOTS};
+use scruple::drivechain::{initial_state, Bundle, LocalVote, TaggedKey, TaggedOutput, SLOTS};
 use scruple::params::{
     Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
 };
@@ -160,7 +160,10 @@ fn mine_with(
 #[test]
 fn drivechain_full_lifecycle_on_devnet() {
     let params = devnet();
-    assert_eq!(params.drivechain_activation_height, 1);
+    assert_eq!(
+        (params.drivechain_period, params.drivechain_threshold),
+        (20, 10)
+    );
     let mut pow = RandomXEngine::new();
     let mut chain = ChainState::new_in_memory(params);
     let m = miner();
@@ -169,11 +172,14 @@ fn drivechain_full_lifecycle_on_devnet() {
     for _ in 0..3 {
         mine(&mut chain, &m, &mut pow);
     }
-    let st = chain.drivechain_state().unwrap();
-    assert!(st.treasury.is_none());
+    let st = chain.drivechain_state();
+    assert!(
+        st.is_none(),
+        "no drivechain state until the treasury is funded"
+    );
 
     // Height 4: bootstrap the treasury with a normal relayed tx paying the initial state address.
-    let bootstrap = st.treasury_address();
+    let bootstrap = initial_state(&chain.params).treasury_address();
     let tx = spend(
         &chain,
         &m,
@@ -240,15 +246,15 @@ fn drivechain_full_lifecycle_on_devnet() {
     let cand_op = chain.utxos_for_addresses(&[cand.address()]);
     assert!(cand_op.is_empty(), "swept");
 
-    // Heights 8..=20: upvote every block (rest of period 0).
-    while chain.height() < 20 {
+    // Heights 8..=19: upvote every block (rest of period 0).
+    while chain.height() < 19 {
         mine(&mut chain, &m, &mut pow);
     }
     let st = chain.drivechain_state().unwrap();
-    assert_eq!(st.slots[2].candidates[0].votes, 1 + 13);
+    assert_eq!(st.slots[2].candidates[0].votes, 1 + 12);
     assert!(chain.utxos_for_addresses(&[receiver.addr_hash]).is_empty());
 
-    // Height 21 starts period 1: the approved peg-out must be paid by the treasury tx.
+    // Height 20 starts period 1: the approved peg-out must be paid by the treasury tx.
     mine(&mut chain, &m, &mut pow);
     let st = chain.drivechain_state().unwrap();
     assert_eq!(st.period, 1);
@@ -270,7 +276,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     for _ in 0..3 {
         mine(&mut chain, &m, &mut pow);
     }
-    let bootstrap = chain.drivechain_state().unwrap().treasury_address();
+    let bootstrap = initial_state(&chain.params).treasury_address();
     let tx = spend(
         &chain,
         &m,
@@ -469,7 +475,7 @@ fn drivechain_state_follows_reorgs() {
     for _ in 0..3 {
         mine(&mut a, &m, &mut pow);
     }
-    let bootstrap = a.drivechain_state().unwrap().treasury_address();
+    let bootstrap = initial_state(&a.params).treasury_address();
     let tx = spend(
         &a,
         &m,
@@ -523,7 +529,7 @@ fn drivechain_announcements_let_any_miner_sweep() {
     for _ in 0..3 {
         mine(&mut chain, &m, &mut pow);
     }
-    let bootstrap = chain.drivechain_state().unwrap().treasury_address();
+    let bootstrap = initial_state(&chain.params).treasury_address();
     let tx = spend(
         &chain,
         &m,
@@ -639,7 +645,7 @@ fn drivechain_refund_path_lets_the_creator_take_back_unswept_outputs() {
     for _ in 0..3 {
         mine(&mut chain, &m, &mut pow);
     }
-    let bootstrap = chain.drivechain_state().unwrap().treasury_address();
+    let bootstrap = initial_state(&chain.params).treasury_address();
     let tx = spend(
         &chain,
         &m,
@@ -739,7 +745,7 @@ fn drivechain_state_survives_a_restart() {
         for _ in 0..3 {
             mine(&mut chain, &m, &mut pow);
         }
-        let bootstrap = chain.drivechain_state().unwrap().treasury_address();
+        let bootstrap = initial_state(&chain.params).treasury_address();
         let tx = spend(
             &chain,
             &m,
@@ -774,12 +780,12 @@ fn drivechain_state_survives_a_restart() {
 }
 
 /// Bootstrap the treasury (h4) and, from `first` on, have a 0.4 XSL peg-out from slot 2 voted up
-/// to 14 votes by the end of period 0 (h20). Returns its receiver.
+/// to 13 votes by the end of period 0 (h19). Returns its receiver.
 fn approved_peg_out(chain: &mut ChainState, m: &Miner, pow: &mut RandomXEngine) -> Output {
     for _ in 0..3 {
         mine(chain, m, pow);
     }
-    let bootstrap = chain.drivechain_state().unwrap().treasury_address();
+    let bootstrap = initial_state(&chain.params).treasury_address();
     let tx = spend(
         chain,
         m,
@@ -811,13 +817,13 @@ fn approved_peg_out(chain: &mut ChainState, m: &Miner, pow: &mut RandomXEngine) 
     chain.add_to_mempool(tx).unwrap();
     mine(chain, m, pow); // h6
     set_vote(2, up(&receiver));
-    while chain.height() < 20 {
+    while chain.height() < 19 {
         mine(chain, m, pow);
     }
     set_vote(2, LocalVote::Abstain);
     assert_eq!(
         chain.drivechain_state().unwrap().slots[2].candidates[0].votes,
-        14
+        13
     );
     receiver
 }
@@ -833,7 +839,7 @@ fn rollover_happens_at_the_period_boundary_even_without_a_treasury_tx() {
     let receiver = approved_peg_out(&mut chain, &m, &mut pow);
     let treasury = chain.drivechain_state().unwrap().treasury.unwrap();
 
-    // h21 opens period 1 without moving the treasury: the winner is approved and owed, its
+    // h20 opens period 1 without moving the treasury: the winner is approved and owed, its
     // amount leaves the slot balance, and the candidates are gone.
     mine_skipping_treasury(&mut chain, &m, &mut pow);
     let st = chain.drivechain_state().unwrap();
@@ -893,7 +899,7 @@ fn rollover_happens_at_the_period_boundary_even_without_a_treasury_tx() {
         mine_skipping_treasury(&mut chain, &m, &mut pow);
     }
     assert_eq!(chain.drivechain_state().unwrap().owed.len(), 1);
-    mine(&mut chain, &m, &mut pow); // h28
+    mine(&mut chain, &m, &mut pow); // h27
     let st = chain.drivechain_state().unwrap();
     assert!(st.owed.is_empty());
     assert_eq!(st.period, 1);
@@ -914,7 +920,7 @@ fn stale_candidates_are_kicked_without_a_treasury_tx() {
     for _ in 0..3 {
         mine(&mut chain, &m, &mut pow);
     }
-    let bootstrap = chain.drivechain_state().unwrap().treasury_address();
+    let bootstrap = initial_state(&chain.params).treasury_address();
     let tx = spend(
         &chain,
         &m,
@@ -970,7 +976,7 @@ fn bundled_peg_outs_are_announced_voted_and_paid_together() {
     for _ in 0..3 {
         mine(&mut chain, &m, &mut pow);
     }
-    let bootstrap = chain.drivechain_state().unwrap().treasury_address();
+    let bootstrap = initial_state(&chain.params).treasury_address();
     let tx = spend(
         &chain,
         &m,
@@ -1034,15 +1040,15 @@ fn bundled_peg_outs_are_announced_voted_and_paid_together() {
     // Upvoting the bundle id approves the whole bundle at the rollover, and the treasury tx of
     // that same block pays every receiver.
     set_vote(2, LocalVote::Up(bundle.id()));
-    while chain.height() < 20 {
+    while chain.height() < 19 {
         mine(&mut chain, &m, &mut pow);
     }
     set_vote(2, LocalVote::Abstain);
     assert_eq!(
         chain.drivechain_state().unwrap().slots[2].candidates[0].votes,
-        14
+        13
     );
-    mine(&mut chain, &m, &mut pow); // h21
+    mine(&mut chain, &m, &mut pow); // h20
     let st = chain.drivechain_state().unwrap();
     assert!(st.owed.is_empty());
     assert!(st.slots[2].candidates.is_empty());

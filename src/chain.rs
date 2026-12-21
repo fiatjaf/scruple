@@ -611,7 +611,7 @@ impl ChainState {
         let best_header_body_validated = best_hdr_stored.is_body_validated();
         let invalid_headers = store.all_invalid_headers()?;
 
-        Ok(Self {
+        let mut chain = Self {
             params,
             store,
             prune_keep_blocks,
@@ -642,7 +642,163 @@ impl ChainState {
             drivechain_requests: Vec::new(),
             #[cfg(test)]
             find_reorg_path_calls: AtomicU64::new(0),
-        })
+        };
+        chain.ensure_drivechain_synced()?;
+        Ok(chain)
+    }
+
+    /// Rebuild the active chain's drivechain states when the database was written by a node that
+    /// predates the drivechain (or the rebuild was interrupted): replay `drivechain::apply_block`
+    /// over every stored block, resolving inputs from the undo records. If an accepted block breaks
+    /// the drivechain rules, rewind the active chain to its parent and mark it invalid so normal
+    /// sync moves to the valid chain.
+    fn ensure_drivechain_synced(&mut self) -> Result<(), ChainError> {
+        const BATCH: usize = 1_000;
+        if self.store.drivechain_tip_hash()? == Some(self.tip_entry.hash) {
+            return Ok(());
+        }
+        if self.pruned_below_height > 1 {
+            return Err(ChainError::InvalidConfig(format!(
+                "cannot rebuild the drivechain state on a pruned database (pruned_below_height={}); resync it",
+                self.pruned_below_height
+            )));
+        }
+
+        let initial = drivechain::initial_state(&self.params);
+        let mut prev: Option<DrivechainState> = None;
+        let mut batch = Vec::with_capacity(BATCH);
+        let mut invalid: Option<(u64, Hash32, String)> = None;
+        for h in 1..=self.tip_entry.height {
+            let hash = self.store.get_active_hash_at(h)?.ok_or_else(|| {
+                StorageError::Corrupt(format!("missing active hash at height {h}"))
+            })?;
+            let block = self.store.get_block(&hash)?.ok_or_else(|| {
+                StorageError::Corrupt(format!("missing active block body at height {h}"))
+            })?;
+            let undo = self.store.get_undo(&hash)?.ok_or_else(|| {
+                StorageError::Corrupt(format!("missing undo record at height {h}"))
+            })?;
+            // Intra-block chaining is forbidden, so the undo record holds every spent input.
+            let spent: HashMap<OutPoint, Utxo> = undo.spent.into_iter().collect();
+            let resolved = block.transactions[1..]
+                .iter()
+                .map(|tx| {
+                    tx.inputs
+                        .iter()
+                        .map(|op| {
+                            spent.get(op).cloned().ok_or_else(|| {
+                                StorageError::Corrupt(format!(
+                                    "undo record at height {h} lacks a spent input"
+                                ))
+                            })
+                        })
+                        .collect::<Result<Vec<Utxo>, _>>()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let txs: Vec<(usize, &Transaction, &[Utxo])> = block.transactions[1..]
+                .iter()
+                .zip(&resolved)
+                .enumerate()
+                .map(|(i, (tx, spent))| (i + 1, tx, spent.as_slice()))
+                .collect();
+            match drivechain::apply_block(&self.params, prev.as_ref().unwrap_or(&initial), h, &txs)
+            {
+                Ok(state) => {
+                    let after = state.treasury.is_some().then_some(state);
+                    batch.push((hash, prev.take(), after.clone()));
+                    prev = after;
+                }
+                Err(e) => {
+                    invalid = Some((h, hash, e));
+                    break;
+                }
+            }
+            if batch.len() >= BATCH {
+                self.store.put_drivechain_states(&batch, None)?;
+                batch.clear();
+            }
+        }
+
+        match invalid {
+            None => {
+                self.store
+                    .put_drivechain_states(&batch, Some(&self.tip_entry.hash))?;
+                if self.tip_entry.height > 0 {
+                    eprintln!(
+                        "[chain] rebuilt drivechain state over heights 1..={}",
+                        self.tip_entry.height
+                    );
+                }
+            }
+            Some((h, hash, e)) => {
+                self.store.put_drivechain_states(&batch, None)?;
+                eprintln!(
+                    "[chain] active block {} at height {h} breaks the drivechain rules ({e}); rewinding to height {}",
+                    hex::encode(hash),
+                    h - 1
+                );
+                // Records the drivechain marker at the new tip, whose states are now complete.
+                self.rewind_active_tip(h - 1)?;
+                self.mark_header_invalid(hash)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Disconnect the active blocks above `height` using their undo records, making the active
+    /// block at `height` the tip. Only used at startup, before the mempool holds anything.
+    fn rewind_active_tip(&mut self, height: u64) -> Result<(), ChainError> {
+        let old_tip_height = self.tip_entry.height;
+        let mut overlay = UtxoOverlay::new(&self.store);
+        let mut txindex_removed: Vec<Hash32> = Vec::new();
+        for h in (height + 1..=old_tip_height).rev() {
+            let hash = self.store.get_active_hash_at(h)?.ok_or_else(|| {
+                StorageError::Corrupt(format!("missing active hash at height {h}"))
+            })?;
+            let undo = self.store.get_undo(&hash)?.ok_or_else(|| {
+                StorageError::Corrupt(format!("missing undo record at height {h}"))
+            })?;
+            overlay.rollback(&undo)?;
+            if self.txindex {
+                let block = self.store.get_block(&hash)?.ok_or_else(|| {
+                    StorageError::Corrupt(format!("missing active block body at height {h}"))
+                })?;
+                txindex_removed.extend(block.transactions.iter().map(|tx| tx.txid()));
+            }
+        }
+
+        let new_tip_hash = self.store.get_active_hash_at(height)?.ok_or_else(|| {
+            StorageError::Corrupt(format!("missing active hash at height {height}"))
+        })?;
+        let entry = self
+            .store
+            .get_header_entry(&new_tip_hash)?
+            .ok_or_else(|| StorageError::Corrupt(format!("missing header at height {height}")))?;
+        let raw = self.store.get_block_raw(&new_tip_hash)?.ok_or_else(|| {
+            StorageError::Corrupt(format!("missing active block body at height {height}"))
+        })?;
+        let (utxos_removed, utxos_added) = overlay.into_diff();
+        self.pruned_below_height = self.store.commit_block(BlockCommit {
+            hash: new_tip_hash,
+            entry: entry.clone(),
+            raw_block: &raw,
+            best_header_update: None,
+            active_update: Some(ActiveChainUpdate {
+                old_tip_height,
+                new_tip_hash,
+                new_tip_height: height,
+                active_height_updates: Vec::new(),
+                undo_entries: Vec::new(),
+                utxos_removed,
+                utxos_added,
+                txindex_update: self.txindex.then(|| (txindex_removed, Vec::new())),
+                validated_side_hashes: Vec::new(),
+            }),
+            prune_keep_blocks: None,
+        })?;
+        self.tip_entry = entry.into();
+        self.tip_watch.publish(self.tip_entry.hash);
+        Ok(())
     }
 
     fn import_legacy_blocks_dat(
@@ -2163,31 +2319,33 @@ impl ChainState {
 
     /// Validate a transaction against an explicit UTXO map and target block height.
     /// Returns the transaction fee on success.
-    /// Drivechain state after block `hash` at `height` (`None` before activation).
+    /// Drivechain state after block `hash` at `height`. There is no state until the treasury
+    /// exists (a block funds the treasury address). Startup rebuilds the states missing from
+    /// databases of older nodes, so a missing undo record means corruption or pruning, never
+    /// "no treasury yet".
     fn drivechain_state_at(
         &self,
         hash: &Hash32,
-        height: u64,
+        _height: u64,
     ) -> Result<Option<DrivechainState>, ChainError> {
-        if !drivechain::is_active(&self.params, height) {
-            return Ok(None);
-        }
-        Ok(self.store.get_undo(hash)?.and_then(|u| u.drivechain))
+        let undo = self.store.get_undo(hash)?.ok_or_else(|| {
+            StorageError::Corrupt(format!(
+                "missing undo record for block {}",
+                hex::encode(hash)
+            ))
+        })?;
+        Ok(undo.drivechain)
     }
 
-    /// Drivechain state at the active tip (`None` before activation).
+    /// Drivechain state at the active tip.
     pub fn drivechain_state(&self) -> Option<DrivechainState> {
         self.drivechain_state_at(&self.tip_entry.hash, self.tip_entry.height)
             .ok()
             .flatten()
     }
 
-    /// State the next block builds on: the tip's, or the initial one if it activates next.
+    /// State the next block builds on.
     fn drivechain_next_base(&self) -> Option<DrivechainState> {
-        let next_height = self.height() + 1;
-        if next_height == self.params.drivechain_activation_height {
-            return Some(drivechain::initial_state(&self.params));
-        }
         self.drivechain_state()
     }
 
@@ -2216,14 +2374,12 @@ impl ChainState {
             .iter()
             .any(|a| drivechain::reveals_restricted(a) && !drivechain::is_refund_spend(a));
         let pays_plain_k = tx.outputs.iter().any(drivechain::pays_plain_k);
-        let active = drivechain::is_active(&self.params, self.height() + 1);
         let spends_treasury = self
             .drivechain_state()
             .and_then(|s| s.treasury)
             .is_some_and(|op| tx.inputs.contains(&op));
-        let is_announcement = active && drivechain::announced_keys(tx).is_some();
-        if spends_treasury || ((reveals_restricted || (active && pays_plain_k)) && !is_announcement)
-        {
+        let is_announcement = drivechain::announced_keys(tx).is_some();
+        if spends_treasury || ((reveals_restricted || pays_plain_k) && !is_announcement) {
             return Err(ChainError::InvalidTx(
                 "non-standard tx: drivechain treasury txs are only built by miners".into(),
             ));
@@ -4386,29 +4542,21 @@ impl ChainState {
             }
         }
 
-        // Drivechain soft-fork rules (cheap; runs before SQIsign verification).
-        if drivechain::is_active(params, height) {
-            let initial;
-            let prev = if height == params.drivechain_activation_height {
-                initial = drivechain::initial_state(params);
-                &initial
-            } else {
-                prev_dc.ok_or_else(|| {
-                    StorageError::Corrupt(format!(
-                        "missing drivechain state for parent of block at height {height}"
-                    ))
-                })?
-            };
+        // Drivechain soft-fork rules (cheap; runs before SQIsign verification). A block with no
+        // drivechain state before it (genesis, or an old chain with no undo states) starts from
+        // the initial state; state is only persisted once the treasury exists.
+        {
+            let initial = drivechain::initial_state(params);
+            let prev = prev_dc.unwrap_or(&initial);
             let dc_txs: Vec<(usize, &Transaction, &[Utxo])> = sig_jobs
                 .iter()
                 .enumerate()
                 .map(|(i, (tx, spent))| (i + 1, *tx, spent.as_slice()))
                 .collect();
-            undo.drivechain_before = Some(prev.clone());
-            undo.drivechain = Some(
-                drivechain::apply_block(params, prev, height, &dc_txs)
-                    .map_err(ChainError::InvalidTx)?,
-            );
+            let state = drivechain::apply_block(params, prev, height, &dc_txs)
+                .map_err(ChainError::InvalidTx)?;
+            undo.drivechain_before = prev_dc.cloned();
+            undo.drivechain = state.treasury.is_some().then_some(state);
         }
 
         let max_reward = BLOCK_REWARD
@@ -4666,12 +4814,11 @@ impl ChainState {
             }
         }
 
-        let drivechain_active = drivechain::is_active(&self.params, next_height);
         for entry in candidates {
             if running_size + entry.size > MAX_BLOCK_SIZE {
                 continue;
             }
-            if drivechain_active && entry.tx.outputs.iter().any(drivechain::pays_plain_k) {
+            if entry.tx.outputs.iter().any(drivechain::pays_plain_k) {
                 continue;
             }
             if entry.tx.inputs.iter().any(|op| used_utxos.contains(op)) {
@@ -6128,5 +6275,225 @@ mod tests {
         chain.add_to_mempool(tx2).unwrap();
         let (blk, _, _) = chain.mine_one_block(alice_hash, &mut pow).unwrap();
         assert_eq!(blk.transactions.len(), 3); // coinbase + 2 signed txs (< 4 jobs)
+    }
+
+    /// Spend `op` (owned by `pk`) into `outputs` plus change back to `pk`, paying `fee`.
+    fn signed_spend(
+        chain: &ChainState,
+        pk: &[u8; crate::crypto::PK_LEN],
+        sk: &[u8],
+        op: OutPoint,
+        mut outputs: Vec<Output>,
+        fee: u64,
+    ) -> Transaction {
+        let utxo = chain.get_utxo(&op).unwrap();
+        let sent: u64 = outputs.iter().map(|o| o.amount).sum();
+        outputs.push(Output::new_v1(
+            crate::crypto::address_hash_from_pubkey(pk),
+            utxo.output.amount - sent - fee,
+        ));
+        outputs.sort();
+        let mut tx = Transaction {
+            coinbase_height: None,
+            inputs: vec![op],
+            outputs,
+            auth: Vec::new(),
+        };
+        let sig = crate::crypto::sign_message(sk, &tx.sighash(&[utxo])).unwrap();
+        tx.auth = vec![TxAuth::single_sig(*pk, sig)];
+        tx
+    }
+
+    fn drivechain_undo_states(
+        chain: &ChainState,
+    ) -> Vec<(Option<DrivechainState>, Option<DrivechainState>)> {
+        (1..=chain.height())
+            .map(|h| {
+                let hash = chain.store.get_active_hash_at(h).unwrap().unwrap();
+                let undo = chain.store.get_undo(&hash).unwrap().unwrap();
+                (undo.drivechain_before, undo.drivechain)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn drivechain_state_is_rebuilt_on_a_database_from_an_older_node() {
+        let dir = temp_dir("dc_backfill");
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut pow = RandomXEngine::new();
+        let (pk, sk) = crate::crypto::generate_keypair_from_seed([0x11; 32]);
+        let addr = crate::crypto::address_hash_from_pubkey(&pk);
+
+        let (tip, state, undo_states) = {
+            let mut chain = ChainState::open(params, &dir, &mut pow).unwrap();
+            for _ in 0..3 {
+                chain.mine_one_block(addr, &mut pow).unwrap();
+            }
+            let bootstrap = drivechain::initial_state(&params).treasury_address();
+            let op = OutPoint {
+                height: 1,
+                tx_index: 0,
+                out_index: 0,
+            };
+            let tx = signed_spend(
+                &chain,
+                &pk,
+                &sk,
+                op,
+                vec![Output::new_v2(bootstrap, 10_000)],
+                5_000,
+            );
+            chain.add_to_mempool(tx).unwrap();
+            for _ in 0..3 {
+                chain.mine_one_block(addr, &mut pow).unwrap();
+            }
+            let state = chain.drivechain_state().unwrap();
+            assert!(state.treasury.is_some());
+            (chain.tip_hash(), state, drivechain_undo_states(&chain))
+        };
+
+        // An older node wrote no drivechain states and no marker.
+        ChainStore::open_file(&dir.join("chain.redb"))
+            .unwrap()
+            .test_forget_drivechain_states();
+
+        let mut chain = ChainState::open(params, &dir, &mut pow).unwrap();
+        assert_eq!(chain.tip_hash(), tip);
+        assert_eq!(chain.drivechain_state().unwrap(), state);
+        assert_eq!(drivechain_undo_states(&chain), undo_states);
+        assert_eq!(chain.store.drivechain_tip_hash().unwrap(), Some(tip));
+        chain.mine_one_block(addr, &mut pow).unwrap();
+        assert_eq!(chain.height(), 7);
+        drop(chain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_block_breaking_drivechain_rules_is_rewound_on_startup() {
+        let dir = temp_dir("dc_backfill_invalid");
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut pow = RandomXEngine::new();
+        let (pk, sk) = crate::crypto::generate_keypair_from_seed([0x22; 32]);
+        let addr = crate::crypto::address_hash_from_pubkey(&pk);
+        let plain_k = crate::crypto::address_hash_from_pubkey(&drivechain::treasury_key().0);
+        let spent_op = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 0,
+        };
+
+        // An older node accepted block 4 paying the plain treasury key, then block 5 on top.
+        let (hash3, hash4) = {
+            let mut chain = ChainState::open(params, &dir, &mut pow).unwrap();
+            for _ in 0..3 {
+                chain.mine_one_block(addr, &mut pow).unwrap();
+            }
+            let hash3 = chain.tip_hash();
+            let tx = signed_spend(
+                &chain,
+                &pk,
+                &sk,
+                spent_op,
+                vec![Output::new_v1(plain_k, 10_000)],
+                5_000,
+            );
+            let spent_utxo = chain.get_utxo(&spent_op).unwrap();
+            let (mut block, _, height) = chain.build_block_template(addr);
+            block.transactions = vec![
+                Transaction::new_coinbase(height, addr, BLOCK_REWARD + 5_000),
+                tx,
+            ];
+            block.header.merkle_root = Block::compute_merkle_root(&block.transactions);
+            let block = solve_custom_block(&chain, block, &mut pow);
+            let hash = block.header.block_hash();
+            let (_, cum_work) = chain
+                .validate_header_against_parent(&block.header, &mut pow)
+                .unwrap();
+            let entry = StoredHeaderEntry {
+                height,
+                hash,
+                cum_work,
+                header: block.header.clone(),
+                flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+            };
+            let mut undo = BlockUndo {
+                spent: vec![(spent_op, spent_utxo)],
+                ..Default::default()
+            };
+            let mut utxos_added = Vec::new();
+            for (tx_index, tx) in block.transactions.iter().enumerate() {
+                for (out_index, out) in tx.outputs.iter().enumerate() {
+                    let op = OutPoint {
+                        height,
+                        tx_index: tx_index as u32,
+                        out_index: out_index as u32,
+                    };
+                    undo.created.push(op);
+                    utxos_added.push((
+                        op,
+                        Utxo {
+                            txid: tx.txid(),
+                            output: out.clone(),
+                            is_coinbase: tx_index == 0,
+                        },
+                    ));
+                }
+            }
+            let updates = chain.compute_best_header_updates(&entry).unwrap();
+            chain
+                .store
+                .commit_block(BlockCommit {
+                    hash,
+                    entry,
+                    raw_block: &block.to_bytes(),
+                    best_header_update: Some((chain.header_height(), updates, hash, height)),
+                    active_update: Some(ActiveChainUpdate {
+                        old_tip_height: chain.height(),
+                        new_tip_hash: hash,
+                        new_tip_height: height,
+                        active_height_updates: vec![(height, hash)],
+                        undo_entries: vec![(hash, undo)],
+                        utxos_removed: vec![spent_op],
+                        utxos_added,
+                        txindex_update: None,
+                        validated_side_hashes: Vec::new(),
+                    }),
+                    prune_keep_blocks: None,
+                })
+                .unwrap();
+            (hash3, hash)
+        };
+        {
+            let mut chain = ChainState::open(params, &dir, &mut pow).unwrap();
+            assert_eq!(chain.tip_hash(), hash4);
+            chain.mine_one_block(addr, &mut pow).unwrap();
+            assert_eq!(chain.height(), 5);
+            assert_eq!(chain.utxos_for_addresses(&[plain_k]).len(), 1);
+        }
+        ChainStore::open_file(&dir.join("chain.redb"))
+            .unwrap()
+            .test_forget_drivechain_states();
+
+        // The upgraded node rewinds to block 3 and refuses block 4 from then on.
+        let mut chain = ChainState::open(params, &dir, &mut pow).unwrap();
+        assert_eq!(chain.height(), 3);
+        assert_eq!(chain.tip_hash(), hash3);
+        assert!(chain.is_header_invalid(&hash4));
+        assert_eq!(chain.header_height(), 3);
+        assert!(chain.get_utxo(&spent_op).is_some());
+        assert!(chain.utxos_for_addresses(&[plain_k]).is_empty());
+        assert_eq!(chain.utxo_count(), 3);
+        assert_eq!(chain.store.drivechain_tip_hash().unwrap(), Some(hash3));
+
+        let (_, h, _) = chain.mine_one_block(addr, &mut pow).unwrap();
+        assert_eq!(h, 4);
+        assert_ne!(chain.tip_hash(), hash4);
+        drop(chain);
+
+        // Already in sync: reopening leaves the new chain alone.
+        let chain = ChainState::open(params, &dir, &mut pow).unwrap();
+        assert_eq!(chain.height(), 4);
+        drop(chain);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

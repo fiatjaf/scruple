@@ -39,6 +39,9 @@ const META_BEST_HEADER_HEIGHT: &str = "best_header_height";
 const META_PRUNED_BELOW_HEIGHT: &str = "pruned_below_height";
 const META_TXINDEX_TIP_HASH: &str = "txindex_tip_hash";
 const META_SEEN_ADDRS_TIP_HASH: &str = "seen_addrs_tip_hash";
+/// Active tip up to which every active undo record carries its drivechain states. Absent on
+/// databases written by nodes that predate the drivechain.
+const META_DRIVECHAIN_TIP_HASH: &str = "drivechain_tip_hash";
 
 /// Bitflags stored on each header entry in `HEADERS_TABLE`.
 pub const FLAG_HAS_BODY: u8 = 0x01;
@@ -135,10 +138,10 @@ pub struct BlockUndo {
     pub created: Vec<OutPoint>,
     /// `(OutPoint, Utxo)` pairs spent by this block (restored to UTXO set when rolling back).
     pub spent: Vec<(OutPoint, Utxo)>,
-    /// Drivechain state before this block (`None` before activation). Lets a reorg recover the
-    /// fork point's state even when the fork block's own undo record was pruned.
+    /// Drivechain state before this block. Lets a reorg recover the fork point's state even when
+    /// the fork block's own undo record was pruned.
     pub drivechain_before: Option<DrivechainState>,
-    /// Drivechain state after this block (`None` before activation).
+    /// Drivechain state after this block.
     pub drivechain: Option<DrivechainState>,
 }
 
@@ -670,6 +673,72 @@ impl ChainStore {
         }
     }
 
+    pub fn drivechain_tip_hash(&self) -> Result<Option<Hash32>, StorageError> {
+        let r = self.db.begin_read()?;
+        let meta_tbl = r.open_table(META_TABLE)?;
+        match meta_tbl.get(META_DRIVECHAIN_TIP_HASH)? {
+            Some(g) => Ok(Some(decode_hash32(g.value(), META_DRIVECHAIN_TIP_HASH)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Overwrite the drivechain states `(hash, before, after)` of existing undo records and, with
+    /// `synced_tip`, record that the active chain's states are complete up to that tip.
+    pub fn put_drivechain_states(
+        &self,
+        states: &[(Hash32, Option<DrivechainState>, Option<DrivechainState>)],
+        synced_tip: Option<&Hash32>,
+    ) -> Result<(), StorageError> {
+        let w = self.db.begin_write()?;
+        {
+            let mut meta_tbl = w.open_table(META_TABLE)?;
+            let mut undo_tbl = w.open_table(UNDO_TABLE)?;
+            for (hash, before, after) in states {
+                let mut undo = match undo_tbl.get(hash)? {
+                    Some(g) => decode_undo(g.value())?,
+                    None => {
+                        return Err(StorageError::Corrupt(format!(
+                            "missing undo record for block {}",
+                            hex::encode(hash)
+                        )))
+                    }
+                };
+                undo.drivechain_before = before.clone();
+                undo.drivechain = after.clone();
+                undo_tbl.insert(hash, encode_undo(&undo).as_slice())?;
+            }
+            if let Some(tip) = synced_tip {
+                meta_tbl.insert(META_DRIVECHAIN_TIP_HASH, tip.as_slice())?;
+            }
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Test-only helper making the database look like one written by a node that predates the
+    /// drivechain: no drivechain states in any undo record and no drivechain marker.
+    #[cfg(test)]
+    pub(crate) fn test_forget_drivechain_states(&self) {
+        let w = self.db.begin_write().unwrap();
+        {
+            let mut meta_tbl = w.open_table(META_TABLE).unwrap();
+            let mut undo_tbl = w.open_table(UNDO_TABLE).unwrap();
+            let mut records = Vec::new();
+            for item in undo_tbl.iter().unwrap() {
+                let (k, v) = item.unwrap();
+                let mut undo = decode_undo(v.value()).unwrap();
+                undo.drivechain_before = None;
+                undo.drivechain = None;
+                records.push((*k.value(), encode_undo(&undo)));
+            }
+            for (hash, bytes) in records {
+                undo_tbl.insert(&hash, bytes.as_slice()).unwrap();
+            }
+            meta_tbl.remove(META_DRIVECHAIN_TIP_HASH).unwrap();
+        }
+        w.commit().unwrap();
+    }
+
     /// Atomically rebuild `TX_INDEX_TABLE` across the entire active chain (`0..=tip_height`)
     /// from stored unpruned blocks and record `tip_hash` as synced.
     /// Returns the total number of indexed transactions.
@@ -1089,6 +1158,7 @@ impl ChainStore {
                     active.new_tip_height.to_le_bytes().as_slice(),
                 )?;
                 meta_tbl.insert(META_SEEN_ADDRS_TIP_HASH, active.new_tip_hash.as_slice())?;
+                meta_tbl.insert(META_DRIVECHAIN_TIP_HASH, active.new_tip_hash.as_slice())?;
 
                 if let Some((removed_txids, added_txs)) = active.txindex_update {
                     for txid in removed_txids {

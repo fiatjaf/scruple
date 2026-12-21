@@ -15,7 +15,7 @@ Scruple has no `OP_RETURN`, so the commitment goes inside an address. The miner 
 ```
 
 - `P` is the miner's own SQIsign public key. It is the only key that can sign, so the reward stays the miner's.
-- `DC_M(aux_root)` is an 83-byte fake key: `"DC_M" | aux_root [32] | 51 zero bytes`. Nobody can sign with it, and it only carries data.
+- `DC_M(aux_root)` is an 83-byte fake key: `"DC_M" | aux_root [32] | 47 zero bytes`. Nobody can sign with it, and it only carries data.
 
 The output's `addr_hash = multisig_address_hash(1, sorted[P, DC_M(aux_root)])` commits to `aux_root`. Nothing on the scruple chain reveals `aux_root`. An aux chain gets the preimage (`P` and `aux_root`) in its proof and recomputes the hash.
 

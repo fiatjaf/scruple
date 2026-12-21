@@ -314,7 +314,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
         assert_eq!(slot(&info, 1)["balance"], 30_000_000);
     }
 
-    // Proposals go in at the start of period 1 (heights 21..=40): two competing peg-outs from
+    // Proposals go in at the start of period 1 (heights 20..=39): two competing peg-outs from
     // slot 0 and one from slot 1, each funded with the bond at h21 and swept by B at h22.
     while a.height() < 20 {
         mine_next(&mut pow);
@@ -385,13 +385,13 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     assert!(candidate_amounts(&a.info(), 1).is_empty());
 
     // Votes run to the end of the period; nothing is paid before the rollover.
-    while a.height() < 40 {
+    while a.height() < 39 {
         mine_next(&mut pow);
     }
-    assert_eq!(candidate_amounts(&b.info(), 0), [(40_000_000, 1 + 18)]);
+    assert_eq!(candidate_amounts(&b.info(), 0), [(40_000_000, 1 + 17)]);
     assert!(a.utxos(r0).is_empty());
 
-    // h41 starts period 2: the approved peg-out is paid to its receiver on both nodes.
+    // h40 starts period 2: the approved peg-out is paid to its receiver on both nodes.
     mine_next(&mut pow);
     for node in [&a, &b] {
         let info = node.info();
@@ -411,6 +411,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
 
     // Refund through the CLI: propose a two-receiver bundle with a refund key from a wallet, fund
     // the bond, and take it back before A's miner (which registered the proposal) sweeps it.
+    mine_next(&mut pow); // h41: plain block
     let wallet_dir = temp_dir("wallet");
     let wallet_path = wallet_dir.join("wallet.json");
     Wallet::create_new().0.save(&wallet_path).unwrap();

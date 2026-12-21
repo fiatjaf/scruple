@@ -199,8 +199,6 @@ pub struct NetworkParams {
     pub default_rpc_port: u16,
     /// Built-in DNS seed endpoints (`host:port`) resolved on startup when DNS seeding is enabled.
     pub default_dns_seeds: &'static [&'static str],
-    /// First height enforcing the drivechain soft fork (`u64::MAX` = not activated).
-    pub drivechain_activation_height: u64,
     /// Drivechain voting period in blocks; candidates reset and approved peg-outs pay at its end.
     pub drivechain_period: u64,
     /// Net upvotes a peg-out candidate needs within one period to be paid.
@@ -223,7 +221,6 @@ impl NetworkParams {
                 default_p2p_port: 18333,
                 default_rpc_port: 18332,
                 default_dns_seeds: MAINNET_DNS_SEEDS,
-                drivechain_activation_height: u64::MAX,
                 drivechain_period: 26_280, // ~3 months of 5-minute blocks
                 drivechain_threshold: 13_140,
             },
@@ -240,9 +237,8 @@ impl NetworkParams {
                 default_p2p_port: 28333,
                 default_rpc_port: 28332,
                 default_dns_seeds: TESTNET_DNS_SEEDS,
-                drivechain_activation_height: u64::MAX,
-                drivechain_period: 26_280,
-                drivechain_threshold: 13_140,
+                drivechain_period: 288, // 24 hours of 5-minute blocks
+                drivechain_threshold: 144,
             },
             Network::Devnet => Self {
                 network,
@@ -257,7 +253,6 @@ impl NetworkParams {
                 default_p2p_port: 18333,
                 default_rpc_port: 18332,
                 default_dns_seeds: &[],
-                drivechain_activation_height: 1,
                 drivechain_period: 20,
                 drivechain_threshold: 10,
             },
@@ -315,12 +310,21 @@ mod tests {
         // Mainnet & Testnet consensus genesis parameters.
         assert_eq!(main.genesis_timestamp, 1_796_421_600);
         assert_eq!(main.genesis_seed, b"scruple-mainnet-genesis-v1");
+        assert_eq!(
+            (main.drivechain_period, main.drivechain_threshold),
+            (26_280, 13_140)
+        );
         assert_eq!(test.target_block_time_secs, 300);
         assert_eq!(test.coinbase_maturity, 6);
         assert_eq!(test.initial_target_bits, 0x1f0f_ffff);
         assert_eq!(test.max_target_bits, 0x207f_ffff);
         assert_eq!(test.genesis_timestamp, 1_796_256_000);
         assert_eq!(test.genesis_seed, b"scruple-testnet-genesis-v1");
+        assert_eq!(
+            (test.drivechain_period, test.drivechain_threshold),
+            (288, 144)
+        );
+        assert_eq!((dev.drivechain_period, dev.drivechain_threshold), (20, 10));
 
         // NetworkParams remains Copy.
         let copy_check: NetworkParams = test;

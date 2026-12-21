@@ -65,7 +65,7 @@ pub fn treasury_key() -> &'static ([u8; PK_LEN], Zeroizing<Vec<u8>>) {
     KEY.get_or_init(|| generate_keypair_from_seed(blake3_domain(b"scruple-drivechain-key-v1", b"")))
 }
 
-/// Whether `o` pays the plain single-sig address of `K` (consensus-invalid once active).
+/// Whether `o` pays the plain single-sig address of `K` (consensus-invalid).
 pub fn pays_plain_k(o: &Output) -> bool {
     static ADDR: OnceLock<Hash32> = OnceLock::new();
     o.addr_version == ADDR_VERSION_SQISIGN_L1
@@ -522,7 +522,7 @@ pub struct Slot {
 /// Full drivechain state after a block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrivechainState {
-    /// Voting period the candidates belong to (`(height - activation) / period`).
+    /// Voting period the candidates belong to (`height / period`).
     pub period: u64,
     /// The canonical treasury UTXO, once bootstrapped.
     pub treasury: Option<OutPoint>,
@@ -742,18 +742,14 @@ impl DrivechainState {
     }
 }
 
-pub fn is_active(params: &NetworkParams, height: u64) -> bool {
-    height >= params.drivechain_activation_height
-}
-
 pub fn period_of(params: &NetworkParams, height: u64) -> u64 {
-    height.saturating_sub(params.drivechain_activation_height) / params.drivechain_period
+    height / params.drivechain_period
 }
 
-/// State in effect at the activation height, before any block applies.
+/// State in effect at genesis (height 0), before any block applies.
 pub fn initial_state(params: &NetworkParams) -> DrivechainState {
     let mut state = DrivechainState {
-        period: period_of(params, params.drivechain_activation_height),
+        period: period_of(params, 0),
         ..Default::default()
     };
     state.committed = state.hash();

@@ -1022,7 +1022,6 @@ fn print_drivechain_info(v: &serde_json::Value) {
         x => x.to_string(),
     };
     println!("active:            {}", s("active"));
-    println!("activation_height: {}", s("activation_height"));
     println!(
         "period:            {} (next block in period {}, {} blocks each, threshold {})",
         s("period"),
@@ -1030,9 +1029,7 @@ fn print_drivechain_info(v: &serde_json::Value) {
         s("period_blocks"),
         s("threshold")
     );
-    if v["active"] != serde_json::Value::Bool(true) {
-        println!("treasury:          not active yet");
-    } else if v["bootstrap_address"].is_string() {
+    if v["bootstrap_address"].is_string() {
         println!(
             "treasury:          not bootstrapped; pay {} to create it",
             s("bootstrap_address")

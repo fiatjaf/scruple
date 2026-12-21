@@ -1854,11 +1854,19 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
             let treasury_amount = treasury
                 .and_then(|op| c.get_utxo(&op))
                 .map(|u| u.output.amount);
+            let bootstrap_address = state
+                .as_ref()
+                .filter(|st| st.treasury.is_none())
+                .map(|st| addr(&st.treasury_address()))
+                .or_else(|| {
+                    state
+                        .is_none()
+                        .then(|| addr(&drivechain::initial_state(&c.params).treasury_address()))
+                });
             ok_resp(serde_json::json!({
-                "activation_height": c.params.drivechain_activation_height,
                 "period_blocks": c.params.drivechain_period,
                 "threshold": c.params.drivechain_threshold,
-                "active": state.is_some(),
+                "active": true,
                 "period": state.as_ref().map(|st| st.period),
                 "next_block_period": drivechain::period_of(&c.params, next_height),
                 "treasury_outpoint": treasury,
@@ -1869,10 +1877,7 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                     .map(|st| addr(&st.committed_key().address())),
                 "state_hash": state.as_ref().map(|st| hex::encode(st.hash())),
                 "committed_state_hash": state.as_ref().map(|st| hex::encode(st.committed)),
-                "bootstrap_address": state
-                    .as_ref()
-                    .filter(|st| st.treasury.is_none())
-                    .map(|st| addr(&st.treasury_address())),
+                "bootstrap_address": bootstrap_address,
                 "slots": slots,
                 "owed": state.as_ref().map(|st| st.owed.iter().map(|(i, b)| {
                     let mut v = bundle_json(net, b);

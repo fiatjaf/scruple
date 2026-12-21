@@ -427,7 +427,7 @@ The following rules are **local node/network policy** (not consensus-critical, s
 
 ## 9. Drivechain Peg (BIP-300-Style Soft Fork, Experimental)
 
-Activated at `drivechain_activation_height` (Devnet: `1`; Mainnet/Testnet: not activated). There are `6` fixed sidechain slots, a voting period of `drivechain_period` blocks (Devnet `20`, otherwise `26,280` ≈ 3 months) and a payout threshold of `drivechain_threshold` net upvotes (Devnet `10`, otherwise `13,140`). Old nodes see ordinary `1-of-2` multisig outputs whose only signing key has a public secret.
+Drivechain is always active from genesis. There are `6` fixed sidechain slots, a voting period of `drivechain_period` blocks (Mainnet `26,280` ≈ 3 months, Testnet `288` = 24 hours, Devnet `20`) and a payout threshold of `drivechain_threshold` net upvotes (Mainnet `13,140`, Testnet `144`, Devnet `10`). Old nodes see ordinary `1-of-2` multisig outputs whose only signing key has a public secret.
 
 ### 9.1 Keys
 
@@ -460,7 +460,7 @@ The state advances on every block, but the treasury only moves in treasury txs. 
 
 1. An input whose auth reveals a `DC_W` or `DC_D` key is valid only in the **treasury tx**, which is the tx spending the canonical treasury UTXO. There is at most one per block. The one exception is a **refund**: a `1-of-3 {K, X, P}` output may be spent anywhere if every signature is by `P`. No transaction may have an output paying the plain single-sig `v1` address of `K`.
 2. Every other input of the treasury tx must be a deposit `1-of-N {K, DC_D, [P]}` or a candidate `1-of-N {K, DC_W.., [P]}` whose `DC_W` keys form a valid bundle. The slot must be `< 6`, and each receiver must have a supported version and `amount >= 1`. A candidate output must carry at least the **proposal bond** of `10,000` grains, whatever the bundle size. Several inputs may carry the same bundle.
-3. **Rollover**, at the start of **every** block: if `period(height) = (height - activation) / period` differs from `state.period`, each slot's most-voted candidate (the earliest swept on a tie) is approved if it has `votes >= threshold` and its bundle's total `<= balance`. Each approved total is debited from its slot and the bundle appended to `owed`. Then all candidates are cleared and `state.period` is updated. Periods are fixed by height, so a block that rolls over late doesn't delay the next period.
+3. **Rollover**, at the start of **every** block: if `period(height) = height / period` differs from `state.period`, each slot's most-voted candidate (the earliest swept on a tie) is approved if it has `votes >= threshold` and its bundle's total `<= balance`. Each approved total is debited from its slot and the bundle appended to `owed`. Then all candidates are cleared and `state.period` is updated. Periods are fixed by height, so a block that rolls over late doesn't delay the next period.
 4. Then, if the block has a treasury tx, in order:
    - **Votes:** each slot with live candidates gets one of abstain, down (`-1` to every candidate) or up on candidate `i` (`+1` to it, `-1` to the others). Votes floor at `0`.
    - **Kicks:** every candidate at `0` votes with `height - candidate.height >= 10` is removed.
