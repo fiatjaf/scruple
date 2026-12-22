@@ -202,13 +202,17 @@ fn slot(info: &serde_json::Value, i: usize) -> &serde_json::Value {
     &info["slots"][i]
 }
 
+/// `(amount, votes)` of a slot's candidates, largest first: the order they are swept in follows
+/// their funding outputs, which depends on their addresses.
 fn candidate_amounts(info: &serde_json::Value, i: usize) -> Vec<(u64, u64)> {
-    slot(info, i)["candidates"]
+    let mut v: Vec<(u64, u64)> = slot(info, i)["candidates"]
         .as_array()
         .unwrap()
         .iter()
         .map(|c| (c["amount"].as_u64().unwrap(), c["votes"].as_u64().unwrap()))
-        .collect()
+        .collect();
+    v.sort_by(|a, b| b.cmp(a));
+    v
 }
 
 fn run_cli(args: &[&str]) -> String {
@@ -251,7 +255,9 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
         pk,
         sk,
     };
-    let user_refund = hex::encode(generate_keypair_from_seed([0x33; 32]).0);
+    let user_refund_pk = generate_keypair_from_seed([0x33; 32]).0;
+    let user_refund = hex::encode(user_refund_pk);
+    let bond_back = address_hash_from_pubkey(&user_refund_pk);
 
     // Node A registers every request; node B only learns about them from announcements.
     let (a, a_p2p) = Node::start("a", params, vec![]);
@@ -335,7 +341,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
                 "refund_key": user_refund,
             }),
         );
-        bonds.push(Output::new_v2(addr_hash(&v), 10_000));
+        bonds.push(Output::new_v2(addr_hash(&v), 100_000));
     }
     pay(&a, &b, &payer, 3, bonds);
     mine_next(&mut pow); // h21 (A)
@@ -354,13 +360,18 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
         [(40_000_000, 1), (30_000_000, 1)]
     );
     assert_eq!(candidate_amounts(&info, 1), [(20_000_000, 1)]);
-    assert_eq!(slot(&info, 0)["balance"], 60_000_000 + 20_000);
+    assert_eq!(slot(&info, 0)["balance"], 60_000_000 + 200_000);
     assert_eq!(a.info()["state_hash"], info["state_hash"]);
 
     // Both miners back the 0.4 XSL peg-out in slot 0, which pushes its rival down. Slot 1 is
     // contested: A votes it down, B votes it up.
     let up = |i: usize| {
-        let c = &slot(&info, i)["candidates"][0];
+        let c = slot(&info, i)["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .max_by_key(|c| c["amount"].as_u64())
+            .unwrap();
         serde_json::json!({ "slot": i, "vote": "up", "bundle": c["bundle"] })
     };
     *a_votes.borrow_mut() = serde_json::json!([up(0), { "slot": 1, "vote": "down" }]);
@@ -391,7 +402,8 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     assert_eq!(candidate_amounts(&b.info(), 0), [(40_000_000, 1 + 17)]);
     assert!(a.utxos(r0).is_empty());
 
-    // h40 starts period 2: the approved peg-out is paid to its receiver on both nodes.
+    // h40 starts period 2: the approved peg-out is paid to its receiver on both nodes, and its
+    // bond back to the proposer's refund key.
     mine_next(&mut pow);
     for node in [&a, &b] {
         let info = node.info();
@@ -401,11 +413,19 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
             [Output::new_v1(r0, 40_000_000)],
             "peg-out paid"
         );
+        assert_eq!(
+            node.utxos(bond_back),
+            [Output::new_v1(bond_back, 100_000)],
+            "bond paid back"
+        );
         assert!(node.utxos(r0b).is_empty() && node.utxos(r1).is_empty());
         assert!(candidate_amounts(&info, 0).is_empty());
-        // Slot 0 keeps both bonds; slot 1 keeps the failed proposal's bond.
-        assert_eq!(slot(&info, 0)["balance"], 60_000_000 + 20_000 - 40_000_000);
-        assert_eq!(slot(&info, 1)["balance"], 30_000_000 + 10_000);
+        // Slot 0 keeps the kicked rival's bond; slot 1 keeps the failed proposal's bond.
+        assert_eq!(
+            slot(&info, 0)["balance"],
+            60_000_000 + 200_000 - 40_000_000 - 100_000
+        );
+        assert_eq!(slot(&info, 1)["balance"], 30_000_000 + 100_000);
     }
     assert_eq!(a.info()["state_hash"], b.info()["state_hash"]);
 
@@ -448,7 +468,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     let proposal = parse_address(cli_field(&out, "proposal address:"))
         .unwrap()
         .1;
-    pay(&a, &b, &payer, 4, vec![Output::new_v2(proposal, 20_000)]);
+    pay(&a, &b, &payer, 4, vec![Output::new_v2(proposal, 200_000)]);
     mine_next(&mut pow); // h42 (B): funded
     assert_eq!(a.utxos(proposal).len(), 1);
 
@@ -473,7 +493,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
         assert!(node.utxos(proposal).is_empty());
         let paid = node.utxos(back);
         assert_eq!(paid.len(), 1);
-        assert!(paid[0].amount > 15_000);
+        assert!(paid[0].amount > 150_000);
         assert!(candidate_amounts(&node.info(), 2).is_empty());
     }
 }

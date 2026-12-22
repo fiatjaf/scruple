@@ -40,8 +40,9 @@ const META_PRUNED_BELOW_HEIGHT: &str = "pruned_below_height";
 const META_TXINDEX_TIP_HASH: &str = "txindex_tip_hash";
 const META_SEEN_ADDRS_TIP_HASH: &str = "seen_addrs_tip_hash";
 /// Active tip up to which every active undo record carries its drivechain states. Absent on
-/// databases written by nodes that predate the drivechain.
-const META_DRIVECHAIN_TIP_HASH: &str = "drivechain_tip_hash";
+/// databases written by nodes that predate the drivechain or candidate bonds (whose states lack
+/// them), so those rebuild their states.
+const META_DRIVECHAIN_TIP_HASH: &str = "drivechain_tip_hash_v2";
 
 /// Bitflags stored on each header entry in `HEADERS_TABLE`.
 pub const FLAG_HAS_BODY: u8 = 0x01;
@@ -1581,14 +1582,15 @@ fn encode_undo(undo: &BlockUndo) -> Vec<u8> {
         buf.extend_from_slice(&encode_utxo(utxo));
     }
     // Optional trailer: flags (bit 0 = before, bit 1 = after, bit 2 = states carry `owed`, bit 3
-    // = candidates are bundles) then the present states.
+    // = candidates are bundles, bit 4 = they carry bonds) then the present states.
     if undo.drivechain_before.is_some() || undo.drivechain.is_some() {
         let mut enc = Encoder::new();
         enc.write_u8(
             u8::from(undo.drivechain_before.is_some())
                 | (u8::from(undo.drivechain.is_some()) << 1)
                 | DC_UNDO_WITH_OWED
-                | DC_UNDO_WITH_BUNDLES,
+                | DC_UNDO_WITH_BUNDLES
+                | DC_UNDO_WITH_BONDS,
         );
         for dc in [&undo.drivechain_before, &undo.drivechain]
             .into_iter()
@@ -1605,6 +1607,8 @@ fn encode_undo(undo: &BlockUndo) -> Vec<u8> {
 const DC_UNDO_WITH_OWED: u8 = 4;
 /// Undo trailer flag: drivechain candidates and owed payouts are bundles of receivers.
 const DC_UNDO_WITH_BUNDLES: u8 = 8;
+/// Undo trailer flag: drivechain candidates and owed payouts carry their bond refunds.
+const DC_UNDO_WITH_BONDS: u8 = 16;
 
 fn decode_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
     if bytes.len() < 8 {
@@ -1662,11 +1666,14 @@ fn decode_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
             let with_owed = flags & DC_UNDO_WITH_OWED != 0;
             // ...and before bundles, bit 3.
             let with_bundles = flags & DC_UNDO_WITH_BUNDLES != 0;
+            // ...and before bonds, bit 4.
+            let with_bonds = flags & DC_UNDO_WITH_BONDS != 0;
             let before = if flags & 1 != 0 {
                 Some(DrivechainState::decode_versioned(
                     dec,
                     with_owed,
                     with_bundles,
+                    with_bonds,
                 )?)
             } else {
                 None
@@ -1676,6 +1683,7 @@ fn decode_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
                     dec,
                     with_owed,
                     with_bundles,
+                    with_bonds,
                 )?)
             } else {
                 None

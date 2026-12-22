@@ -6,7 +6,9 @@ use std::cell::RefCell;
 
 use scruple::chain::{now_unix_secs, ChainError, ChainState, TemplateOptions};
 use scruple::crypto::{address_hash_from_pubkey, generate_keypair_from_seed, sign_message, Hash32};
-use scruple::drivechain::{initial_state, Bundle, LocalVote, TaggedKey, TaggedOutput, SLOTS};
+use scruple::drivechain::{
+    initial_state, Bundle, LocalVote, Owed, TaggedKey, TaggedOutput, SLOTS,
+};
 use scruple::params::{
     Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
 };
@@ -207,7 +209,7 @@ fn drivechain_full_lifecycle_on_devnet() {
         &mut pow,
     );
 
-    // Height 6: propose paying 0.4 XSL from slot 2 to `receiver`, funded with a 20k-grain output.
+    // Height 6: propose paying 0.4 XSL from slot 2 to `receiver`, funded with a 200k-grain output.
     let receiver = Output::new_v1([0xee; 32], 40_000_000);
     let cand = TaggedKey::Withdraw {
         slot: 2,
@@ -218,7 +220,7 @@ fn drivechain_full_lifecycle_on_devnet() {
         &chain,
         &m,
         coinbase_op(2),
-        vec![Output::new_v2(cand.address(), 20_000)],
+        vec![Output::new_v2(cand.address(), 200_000)],
         5_000,
     );
     chain.add_to_mempool(tx).unwrap();
@@ -231,7 +233,7 @@ fn drivechain_full_lifecycle_on_devnet() {
     mine(&mut chain, &m, &mut pow);
     let st = chain.drivechain_state().unwrap();
     // The deposit plus the proposal's bond.
-    assert_eq!(st.slots[2].balance, 100_000_000 + 20_000);
+    assert_eq!(st.slots[2].balance, 100_000_000 + 200_000);
     let c = &st.slots[2].candidates[0];
     assert_eq!(c.bundle, single(&receiver));
     assert_eq!(
@@ -239,7 +241,7 @@ fn drivechain_full_lifecycle_on_devnet() {
         "proposal counts as the first vote; votes apply before it"
     );
     let treasury_utxo = chain.get_utxo(&st.treasury.unwrap()).unwrap();
-    assert_eq!(treasury_utxo.output.amount, 10_000 + 100_000_000 + 20_000);
+    assert_eq!(treasury_utxo.output.amount, 10_000 + 100_000_000 + 200_000);
     assert_eq!(treasury_utxo.output.addr_hash, st.treasury_address());
 
     // Spending a candidate output outside the treasury tx is rejected by the mempool...
@@ -259,12 +261,12 @@ fn drivechain_full_lifecycle_on_devnet() {
     let st = chain.drivechain_state().unwrap();
     assert_eq!(st.period, 1);
     assert!(st.slots[2].candidates.is_empty());
-    assert_eq!(st.slots[2].balance, 60_020_000);
+    assert_eq!(st.slots[2].balance, 60_200_000);
     let paid = chain.utxos_for_addresses(&[receiver.addr_hash]);
     assert_eq!(paid.len(), 1);
     assert_eq!(paid[0].1.output, receiver);
     let treasury_utxo = chain.get_utxo(&st.treasury.unwrap()).unwrap();
-    assert_eq!(treasury_utxo.output.amount, 10_000 + 60_020_000);
+    assert_eq!(treasury_utxo.output.amount, 10_000 + 60_200_000);
 }
 
 #[test]
@@ -296,7 +298,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
         &chain,
         &m,
         coinbase_op(2),
-        vec![Output::new_v2(cand.address(), 20_000)],
+        vec![Output::new_v2(cand.address(), 200_000)],
         5_000,
     );
     chain.add_to_mempool(tx).unwrap();
@@ -397,7 +399,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
         &chain,
         &m,
         coinbase_op(3),
-        vec![Output::new_v2(rival.address(), 20_000)],
+        vec![Output::new_v2(rival.address(), 200_000)],
         5_000,
     );
     chain.add_to_mempool(tx).unwrap();
@@ -428,7 +430,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
         &m,
         coinbase_op(4),
         vec![
-            Output::new_v2(third.address(), 20_000),
+            Output::new_v2(third.address(), 200_000),
             Output::new_v2(cheap.address(), 9_999),
         ],
         5_000,
@@ -456,7 +458,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     assert!(st.slots[1].candidates.is_empty());
     assert_eq!(chain.utxos_for_addresses(&[cheap.address()]).len(), 1);
     // Every swept bond went to slot 0.
-    assert_eq!(st.slots[0].balance, 3 * 20_000);
+    assert_eq!(st.slots[0].balance, 3 * 200_000);
 }
 
 #[test]
@@ -555,7 +557,7 @@ fn drivechain_announcements_let_any_miner_sweep() {
         &m,
         coinbase_op(2),
         vec![
-            Output::new_v2(cand.address(), 20_000),
+            Output::new_v2(cand.address(), 200_000),
             Output::new_v2(depo.address(), 1_000_000),
         ],
         5_000,
@@ -624,7 +626,7 @@ fn drivechain_announcements_let_any_miner_sweep() {
     mine(&mut chain, &m, &mut pow); // h7
     let st = chain.drivechain_state().unwrap();
     assert_eq!(st.slots[1].candidates[0].bundle, single(&receiver));
-    assert_eq!(st.slots[1].balance, 20_000);
+    assert_eq!(st.slots[1].balance, 200_000);
     assert_eq!(st.slots[3].balance, 1_000_000);
     assert!(chain
         .utxos_for_addresses(&[cand.address(), depo.address()])
@@ -674,8 +676,8 @@ fn drivechain_refund_path_lets_the_creator_take_back_unswept_outputs() {
         &m,
         coinbase_op(2),
         vec![
-            Output::new_v2(refunded.address(), 20_000),
-            Output::new_v2(kept.address(), 20_000),
+            Output::new_v2(refunded.address(), 200_000),
+            Output::new_v2(kept.address(), 200_000),
         ],
         5_000,
     );
@@ -716,7 +718,7 @@ fn drivechain_refund_path_lets_the_creator_take_back_unswept_outputs() {
     let st = chain.drivechain_state().unwrap();
     assert!(st.slots[0].candidates.is_empty());
     assert_eq!(st.slots[1].candidates.len(), 1);
-    assert_eq!(st.slots[1].balance, 20_000);
+    assert_eq!(st.slots[1].balance, 200_000);
     assert!(chain
         .utxos_for_addresses(&[refunded.address(), kept.address()])
         .is_empty());
@@ -752,7 +754,7 @@ fn drivechain_state_survives_a_restart() {
             coinbase_op(1),
             vec![
                 Output::new_v2(bootstrap, 10_000),
-                Output::new_v2(cand.address(), 20_000),
+                Output::new_v2(cand.address(), 200_000),
             ],
             5_000,
         );
@@ -811,7 +813,7 @@ fn approved_peg_out(chain: &mut ChainState, m: &Miner, pow: &mut RandomXEngine) 
         chain,
         m,
         coinbase_op(2),
-        vec![Output::new_v2(cand.address(), 20_000)],
+        vec![Output::new_v2(cand.address(), 200_000)],
         5_000,
     );
     chain.add_to_mempool(tx).unwrap();
@@ -846,8 +848,15 @@ fn rollover_happens_at_the_period_boundary_even_without_a_treasury_tx() {
     assert_eq!(st.period, 1);
     assert_eq!(st.treasury, Some(treasury));
     assert!(st.slots[2].candidates.is_empty());
-    assert_eq!(st.owed, vec![(2, single(&receiver))]);
-    assert_eq!(st.slots[2].balance, 100_020_000 - 40_000_000);
+    assert_eq!(
+        st.owed,
+        vec![Owed {
+            slot: 2,
+            bundle: single(&receiver),
+            bond: None,
+        }]
+    );
+    assert_eq!(st.slots[2].balance, 100_200_000 - 40_000_000);
     assert!(chain.utxos_for_addresses(&[receiver.addr_hash]).is_empty());
 
     // A treasury tx must pay what is owed, exactly.
@@ -903,12 +912,12 @@ fn rollover_happens_at_the_period_boundary_even_without_a_treasury_tx() {
     let st = chain.drivechain_state().unwrap();
     assert!(st.owed.is_empty());
     assert_eq!(st.period, 1);
-    assert_eq!(st.slots[2].balance, 60_020_000);
+    assert_eq!(st.slots[2].balance, 60_200_000);
     let paid = chain.utxos_for_addresses(&[receiver.addr_hash]);
     assert_eq!(paid.len(), 1);
     assert_eq!(paid[0].1.output, receiver);
     let treasury_utxo = chain.get_utxo(&st.treasury.unwrap()).unwrap();
-    assert_eq!(treasury_utxo.output.amount, 10_000 + 60_020_000);
+    assert_eq!(treasury_utxo.output.amount, 10_000 + 60_200_000);
     assert_eq!(treasury_utxo.output.addr_hash, st.treasury_address());
 }
 
@@ -940,7 +949,7 @@ fn stale_candidates_are_kicked_without_a_treasury_tx() {
         &chain,
         &m,
         coinbase_op(2),
-        vec![Output::new_v2(cand.address(), 15_000)],
+        vec![Output::new_v2(cand.address(), 150_000)],
         5_000,
     );
     chain.add_to_mempool(tx).unwrap();
@@ -965,7 +974,7 @@ fn stale_candidates_are_kicked_without_a_treasury_tx() {
     let st = chain.drivechain_state().unwrap();
     assert_eq!(st.treasury, treasury, "still no treasury tx");
     assert!(st.slots[0].candidates.is_empty());
-    assert_eq!(st.slots[0].balance, 15_000, "the bond stays in the slot");
+    assert_eq!(st.slots[0].balance, 150_000, "the bond stays in the slot");
 }
 
 #[test]
@@ -998,20 +1007,23 @@ fn bundled_peg_outs_are_announced_voted_and_paid_together() {
         &mut pow,
     ); // h5
 
-    // h6: fund a bundle of three receivers, without registering it with this miner.
+    // h6: fund a bundle of three receivers, with a refund key to get the bond back, without
+    // registering it with this miner.
+    let (refund_key, _) = generate_keypair_from_seed([0x55; 32]);
     let receivers = vec![
         Output::new_v1([0xe1; 32], 10_000_000),
         Output::new_v2([0xe2; 32], 20_000_000),
         Output::new_v1([0xe3; 32], 5_000_000),
     ];
     let bundle = Bundle::new(receivers.clone()).unwrap();
-    let out = TaggedOutput::withdraw(2, &bundle, None);
+    let out = TaggedOutput::withdraw(2, &bundle, Some(refund_key));
     assert_eq!(out.keys().len(), 3);
+    let bond = Output::new_v1(address_hash_from_pubkey(&refund_key), 200_000);
     let tx = spend(
         &chain,
         &m,
         coinbase_op(2),
-        vec![Output::new_v2(out.address(), 20_000)],
+        vec![Output::new_v2(out.address(), 200_000)],
         5_000,
     );
     chain.add_to_mempool(tx).unwrap();
@@ -1036,9 +1048,12 @@ fn bundled_peg_outs_are_announced_voted_and_paid_together() {
     let st = chain.drivechain_state().unwrap();
     assert_eq!(st.slots[2].candidates.len(), 1);
     assert_eq!(st.slots[2].candidates[0].bundle, bundle);
+    // The bond is in the slot balance, and the candidate remembers whom to pay it back to.
+    assert_eq!(st.slots[2].candidates[0].bond, Some(bond.clone()));
+    assert_eq!(st.slots[2].balance, 100_200_000);
 
-    // Upvoting the bundle id approves the whole bundle at the rollover, and the treasury tx of
-    // that same block pays every receiver.
+    // Upvoting the bundle id (which doesn't cover the bond) approves the whole bundle at the
+    // rollover, and the treasury tx of that same block pays every receiver and the bond back.
     set_vote(2, LocalVote::Up(bundle.id()));
     while chain.height() < 19 {
         mine(&mut chain, &m, &mut pow);
@@ -1052,8 +1067,8 @@ fn bundled_peg_outs_are_announced_voted_and_paid_together() {
     let st = chain.drivechain_state().unwrap();
     assert!(st.owed.is_empty());
     assert!(st.slots[2].candidates.is_empty());
-    assert_eq!(st.slots[2].balance, 100_020_000 - 35_000_000);
-    for r in &receivers {
+    assert_eq!(st.slots[2].balance, 100_200_000 - 35_000_000 - 200_000);
+    for r in receivers.iter().chain([&bond]) {
         let paid = chain.utxos_for_addresses(&[r.addr_hash]);
         assert_eq!(paid.len(), 1);
         assert_eq!(paid[0].1.output, *r);

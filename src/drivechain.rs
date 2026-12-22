@@ -48,9 +48,10 @@ pub const MAX_CANDIDATES: usize = 2;
 pub const MAX_BUNDLE: usize = MAX_MULTISIG_KEYS - 2;
 /// A candidate at 0 votes is dropped once it is this many blocks old.
 pub const KICK_AGE: u64 = 10;
-/// Minimum amount of a peg-out candidate output. It is credited to the slot balance when swept;
-/// the sidechain counts it towards the peg-out amount, so only a failed proposal loses it.
-pub const PROPOSAL_BOND: u64 = 10_000;
+/// Minimum amount of a peg-out candidate output. It is credited to the slot balance when swept,
+/// and if the bundle is approved the slot pays it back to the candidate's refund key alongside
+/// the bundle (see [`Candidate::bond`]), so only a failed proposal loses it.
+pub const PROPOSAL_BOND: u64 = 100_000;
 
 /// 4-byte tag prefixing a fake key that proposes a peg-out candidate.
 pub const TAG_W: [u8; 4] = *b"DC_W";
@@ -62,7 +63,7 @@ pub const TAG_S: [u8; 4] = *b"DC_S";
 /// The public treasury keypair `K`; its secret is derived from a fixed public seed.
 pub fn treasury_key() -> &'static ([u8; PK_LEN], Zeroizing<Vec<u8>>) {
     static KEY: OnceLock<([u8; PK_LEN], Zeroizing<Vec<u8>>)> = OnceLock::new();
-    KEY.get_or_init(|| generate_keypair_from_seed(blake3_domain(b"scruple-drivechain-key-v1", b"")))
+    KEY.get_or_init(|| generate_keypair_from_seed(blake3_domain(b"scruple-drivechain-key-v2", b"")))
 }
 
 /// Whether `o` pays the plain single-sig address of `K` (consensus-invalid).
@@ -153,6 +154,25 @@ impl Bundle {
     fn decode_single(dec: &mut Decoder<'_>) -> CodecResult<Self> {
         Self::new(vec![read_output(dec)?])
             .ok_or_else(|| CodecError::OutOfBounds("drivechain receiver".into()))
+    }
+}
+
+fn write_bond(enc: &mut Encoder, bond: &Option<Output>) {
+    match bond {
+        None => enc.write_u8(0),
+        Some(o) => {
+            enc.write_u8(1);
+            enc.write_u8(o.addr_version);
+            enc.write_bytes(&o.addr_hash);
+            enc.write_u64_le(o.amount);
+        }
+    }
+}
+
+fn read_bond(dec: &mut Decoder<'_>) -> CodecResult<Option<Output>> {
+    match dec.read_u8()? {
+        0 => Ok(None),
+        _ => read_output(dec).map(Some),
     }
 }
 
@@ -398,9 +418,11 @@ pub fn auth_tagged_key(auth: &TxAuth) -> Option<TaggedOutput> {
     TaggedOutput::new(keys, refund)
 }
 
-/// Whether `auth` reveals a withdraw/deposit key.
+/// Whether `auth` reveals a withdraw/deposit key alongside `K`. Tagged keys next to anything
+/// else (such as the `K` of an earlier version of the peg) are just a multisig.
 pub fn reveals_restricted(auth: &TxAuth) -> bool {
-    auth_pubkeys(auth).iter().any(TaggedKey::is_restricted)
+    let keys = auth_pubkeys(auth);
+    keys.contains(&treasury_key().0) && keys.iter().any(TaggedKey::is_restricted)
 }
 
 /// Whether `auth` is the creator taking back a `1-of-3 {K, X, refund}` output: every signature
@@ -510,6 +532,40 @@ pub struct Candidate {
     pub bundle: Bundle,
     pub votes: u32,
     pub height: u64,
+    /// The bond paid back if the bundle is approved: the whole candidate output that swept it
+    /// first, to its refund key's single-sig address (`None` without a refund key). It is not
+    /// part of the bundle id, so anyone can propose a bundle and get their own bond back, nor of
+    /// the state hash: every node reads it from the sweeping tx and votes can't change it.
+    pub bond: Option<Output>,
+}
+
+/// The output paying a candidate's bond back to its refund key.
+pub fn bond_refund(refund: Option<[u8; PK_LEN]>, amount: u64) -> Option<Output> {
+    refund.map(|p| Output::new_v1(address_hash_from_pubkey(&p), amount))
+}
+
+/// A peg-out approved at a rollover and not paid yet: the slot it came from, its bundle and the
+/// proposer's bond refund (see [`Candidate::bond`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owed {
+    pub slot: usize,
+    pub bundle: Bundle,
+    pub bond: Option<Output>,
+}
+
+impl Owed {
+    /// Every output the treasury tx must pay for this peg-out.
+    pub fn outputs(&self) -> impl Iterator<Item = &Output> {
+        self.bundle.receivers().iter().chain(&self.bond)
+    }
+
+    /// What the peg-out takes from its slot (saturating, so an impossible sum is never
+    /// approved).
+    pub fn total(&self) -> u64 {
+        self.bundle
+            .total()
+            .saturating_add(self.bond.as_ref().map_or(0, |b| b.amount))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -527,9 +583,9 @@ pub struct DrivechainState {
     /// The canonical treasury UTXO, once bootstrapped.
     pub treasury: Option<OutPoint>,
     pub slots: [Slot; SLOTS],
-    /// Peg-outs approved at a rollover and not paid yet, as `(slot, bundle)`. Their amounts are
-    /// already out of the slot balances; the next treasury tx must pay all of their receivers.
-    pub owed: Vec<(usize, Bundle)>,
+    /// Peg-outs approved at a rollover and not paid yet. Their amounts are already out of the
+    /// slot balances; the next treasury tx must pay all of their receivers and bonds.
+    pub owed: Vec<Owed>,
     /// The state hash the treasury's address commits to: this state's hash as of the last
     /// treasury tx (or the bootstrap). The state may have advanced since, but the treasury's
     /// spender still reveals `DC_S(committed)`.
@@ -586,25 +642,32 @@ impl DrivechainState {
             }
         }
         self.encode_slots(enc);
+        // Bonds come after the slots, which are encoded as in the state hash.
+        for c in self.slots.iter().flat_map(|s| &s.candidates) {
+            write_bond(enc, &c.bond);
+        }
         enc.write_u8(self.owed.len() as u8);
-        for (slot, b) in &self.owed {
-            enc.write_u8(*slot as u8);
-            b.encode(enc);
+        for o in &self.owed {
+            enc.write_u8(o.slot as u8);
+            o.bundle.encode(enc);
+            write_bond(enc, &o.bond);
         }
         enc.write_bytes(&self.committed);
     }
 
     pub fn decode(dec: &mut Decoder<'_>) -> CodecResult<Self> {
-        Self::decode_versioned(dec, true, true)
+        Self::decode_versioned(dec, true, true, true)
     }
 
     /// Decode a state, with `owed` and `committed` or (`with_owed == false`) in the format
     /// written before they existed, when the state only changed in treasury txs. Without
-    /// `with_bundles`, every candidate and owed payout is a single receiver.
+    /// `with_bundles`, every candidate and owed payout is a single receiver; without
+    /// `with_bonds`, none has a bond.
     pub fn decode_versioned(
         dec: &mut Decoder<'_>,
         with_owed: bool,
         with_bundles: bool,
+        with_bonds: bool,
     ) -> CodecResult<Self> {
         let read_bundle = if with_bundles {
             Bundle::decode
@@ -630,7 +693,13 @@ impl DrivechainState {
                     bundle: read_bundle(dec)?,
                     votes: dec.read_u32_le()?,
                     height: dec.read_u64_le()?,
+                    bond: None,
                 });
+            }
+        }
+        if with_bonds {
+            for c in slots.iter_mut().flat_map(|s| &mut s.candidates) {
+                c.bond = read_bond(dec)?;
             }
         }
         let mut owed = Vec::new();
@@ -649,7 +718,9 @@ impl DrivechainState {
                         "owed payout in slot {slot}"
                     )));
                 }
-                owed.push((slot, read_bundle(dec)?));
+                let bundle = read_bundle(dec)?;
+                let bond = if with_bonds { read_bond(dec)? } else { None };
+                owed.push(Owed { slot, bundle, bond });
             }
             committed = Some(dec.read_array::<32>()?);
         }
@@ -665,8 +736,8 @@ impl DrivechainState {
     }
 
     /// For each slot, its most-voted candidate (the earliest on a tie) if it passed the threshold
-    /// in a finished period and can be paid from the slot.
-    fn approved_payouts(&self, params: &NetworkParams) -> Vec<(usize, Bundle)> {
+    /// in a finished period and can be paid, with its bond, from the slot.
+    fn approved_payouts(&self, params: &NetworkParams) -> Vec<Owed> {
         self.slots
             .iter()
             .enumerate()
@@ -675,8 +746,12 @@ impl DrivechainState {
                     .candidates
                     .iter()
                     .reduce(|best, c| if c.votes > best.votes { c } else { best })?;
-                (c.votes >= params.drivechain_threshold && c.bundle.total() <= s.balance)
-                    .then(|| (i, c.bundle.clone()))
+                let o = Owed {
+                    slot: i,
+                    bundle: c.bundle.clone(),
+                    bond: c.bond.clone(),
+                };
+                (c.votes >= params.drivechain_threshold && o.total() <= s.balance).then_some(o)
             })
             .collect()
     }
@@ -688,10 +763,10 @@ impl DrivechainState {
         if period == self.period {
             return;
         }
-        for (i, b) in self.approved_payouts(params) {
+        for o in self.approved_payouts(params) {
             // `approved_payouts` checked `total <= balance`.
-            self.slots[i].balance -= b.total();
-            self.owed.push((i, b));
+            self.slots[o.slot].balance -= o.total();
+            self.owed.push(o);
         }
         for s in self.slots.iter_mut() {
             s.candidates.clear();
@@ -756,11 +831,11 @@ pub fn initial_state(params: &NetworkParams) -> DrivechainState {
     state
 }
 
-/// What the treasury tx contributes besides votes: new candidates (distinct bundles) and
-/// credits (deposits plus proposal bonds) per slot.
+/// What the treasury tx contributes besides votes: new candidates (distinct bundles, each with
+/// the bond of the first input carrying it) and credits (deposits plus proposal bonds) per slot.
 #[derive(Debug, Default)]
 struct TreasuryInputs {
-    candidates: [Vec<Bundle>; SLOTS],
+    candidates: [Vec<(Bundle, Option<Output>)>; SLOTS],
     deposits: [u64; SLOTS],
     treasury_amount: u64,
 }
@@ -866,15 +941,16 @@ fn collect_treasury_inputs(
             .as_ref()
             .and_then(TaggedOutput::slot)
             .ok_or("drivechain: treasury tx input is not a deposit or a peg-out candidate")?;
-        if let Some(bundle) = tagged.and_then(|o| o.bundle()) {
+        if let Some(bundle) = tagged.as_ref().and_then(TaggedOutput::bundle) {
             if utxo.output.amount < PROPOSAL_BOND {
                 return Err(format!(
                     "drivechain: peg-out candidate below the {PROPOSAL_BOND}-grain bond"
                 ));
             }
             let c = &mut ti.candidates[slot];
-            if !c.contains(&bundle) {
-                c.push(bundle);
+            if !c.iter().any(|(b, _)| *b == bundle) {
+                let bond = bond_refund(tagged.as_ref().and_then(|o| o.refund), utxo.output.amount);
+                c.push((bundle, bond));
             }
         }
         let d = &mut ti.deposits[slot];
@@ -898,7 +974,7 @@ fn next_state(
     s.apply_votes(votes)?;
     s.kick_stale(height);
     for (i, cands) in ti.candidates.iter().enumerate() {
-        for bundle in cands {
+        for (bundle, bond) in cands {
             let live = &mut s.slots[i].candidates;
             if live.iter().any(|c| c.bundle == *bundle) {
                 return Err(format!("drivechain: candidate already live in slot {i}"));
@@ -911,6 +987,7 @@ fn next_state(
                 bundle: bundle.clone(),
                 votes: 1,
                 height,
+                bond: bond.clone(),
             });
         }
     }
@@ -962,7 +1039,7 @@ fn apply_treasury_tx(
 
     // Outputs = payouts (exact) + exactly one new treasury output.
     let mut remaining: Vec<(usize, &Output)> = tx.outputs.iter().enumerate().collect();
-    for p in payouts.iter().flat_map(|(_, b)| b.receivers()) {
+    for p in payouts.iter().flat_map(Owed::outputs) {
         let pos = remaining
             .iter()
             .position(|(_, o)| *o == p)
@@ -973,7 +1050,7 @@ fn apply_treasury_tx(
         return Err("drivechain: treasury tx must have exactly one non-payout output".into());
     };
     let deposits: u64 = ti.deposits.iter().sum();
-    let paid: u64 = payouts.iter().map(|(_, b)| b.total()).sum();
+    let paid: u64 = payouts.iter().map(Owed::total).sum();
     let expected_amount = ti
         .treasury_amount
         .checked_add(deposits)
@@ -1041,6 +1118,10 @@ pub fn build_treasury_tx(
         ..Default::default()
     };
     let mut chosen: Vec<&PendingInput> = Vec::new();
+    // In the order the tx spends them, so a bundle's bond is its first input's, as validation
+    // sees it.
+    let mut pending: Vec<&PendingInput> = pending.iter().collect();
+    pending.sort_by_key(|p| p.outpoint);
     for p in pending {
         let Some(i) = p.output.slot().filter(|i| *i < SLOTS) else {
             continue;
@@ -1051,13 +1132,13 @@ pub fn build_treasury_tx(
             }
             let live = &voted.slots[i].candidates;
             let new = &mut ti.candidates[i];
-            if !new.contains(&bundle) {
+            if !new.iter().any(|(b, _)| *b == bundle) {
                 if live.iter().any(|c| c.bundle == bundle)
                     || live.len() + new.len() >= MAX_CANDIDATES
                 {
                     continue;
                 }
-                new.push(bundle);
+                new.push((bundle, bond_refund(p.output.refund, p.utxo.output.amount)));
             }
         }
         ti.deposits[i] = ti.deposits[i].checked_add(p.utxo.output.amount)?;
@@ -1070,7 +1151,7 @@ pub fn build_treasury_tx(
 
     let next = next_state(&base, height, &effective_votes, &ti).ok()?;
     let deposits: u64 = ti.deposits.iter().sum();
-    let paid: u64 = payouts.iter().map(|(_, b)| b.total()).sum();
+    let paid: u64 = payouts.iter().map(Owed::total).sum();
     let amount = ti
         .treasury_amount
         .checked_add(deposits)?
@@ -1080,7 +1161,7 @@ pub fn build_treasury_tx(
     inputs.extend(chosen.iter().map(|p| (p.outpoint, p.utxo.clone())));
     inputs.sort_by_key(|(op, _)| *op);
 
-    let mut outputs: Vec<Output> = payouts.into_iter().flat_map(|(_, b)| b.receivers).collect();
+    let mut outputs: Vec<Output> = payouts.iter().flat_map(Owed::outputs).cloned().collect();
     outputs.push(Output::new_v2(next.treasury_address(), amount));
     outputs.sort();
 
@@ -1165,10 +1246,14 @@ mod tests {
                 .unwrap(),
                 votes,
                 height: 9,
+                bond: bond_refund((i == 0).then_some([0x55u8; PK_LEN]), 10_000),
             });
         }
-        s.owed
-            .push((2, Bundle::new(vec![Output::new_v2([3u8; 32], 40)]).unwrap()));
+        s.owed.push(Owed {
+            slot: 2,
+            bundle: Bundle::new(vec![Output::new_v2([3u8; 32], 40)]).unwrap(),
+            bond: Some(Output::new_v1([6u8; 32], 12_000)),
+        });
         s.committed = [8u8; 32];
         let mut enc = Encoder::new();
         s.encode(&mut enc);
@@ -1176,6 +1261,11 @@ mod tests {
         let mut dec = Decoder::new(&bytes);
         assert_eq!(DrivechainState::decode(&mut dec).unwrap(), s);
         dec.ensure_eof().unwrap();
+
+        // Bonds are not part of the state hash.
+        let mut unbonded = s.clone();
+        unbonded.slots[2].candidates[0].bond = None;
+        assert_eq!(unbonded.hash(), s.hash());
 
         // Records from before `owed` end right after the slots; before bundles, each candidate
         // was a single receiver.
@@ -1197,7 +1287,7 @@ mod tests {
         }
         let old_bytes = old_enc.into_bytes();
         let mut dec = Decoder::new(&old_bytes);
-        let old = DrivechainState::decode_versioned(&mut dec, false, false).unwrap();
+        let old = DrivechainState::decode_versioned(&mut dec, false, false, false).unwrap();
         dec.ensure_eof().unwrap();
         assert!(old.owed.is_empty());
         assert_eq!(old.committed, old.hash());
@@ -1261,6 +1351,7 @@ mod tests {
             bundle: Bundle::new(vec![Output::new_v1([b; 32], 1)]).unwrap(),
             votes: 1,
             height: 0,
+            bond: None,
         };
         s.slots[0].candidates.push(cand(0));
         s.slots[4].candidates = vec![cand(1), cand(2)];
@@ -1276,6 +1367,7 @@ mod tests {
                 bundle: Bundle::new(vec![Output::new_v1([b; 32], 1)]).unwrap(),
                 votes: 1,
                 height,
+                bond: None,
             });
         }
         let mut votes = [Vote::Abstain; SLOTS];

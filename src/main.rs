@@ -1013,6 +1013,13 @@ fn print_drivechain_bundle(header: &str, b: &serde_json::Value) {
             r["receiver"].as_str().unwrap_or_default()
         );
     }
+    if let Some(bond) = b["bond"].as_object() {
+        println!(
+            "      bond: {} grains back to {} if approved",
+            bond["amount"],
+            bond["receiver"].as_str().unwrap_or_default()
+        );
+    }
 }
 
 fn print_drivechain_info(v: &serde_json::Value) {
@@ -2904,7 +2911,7 @@ fn run() -> Result<(), String> {
                     print_drivechain_bundle("proposal", &v["bundle"]);
                     print_drivechain_keys(&v);
                     println!(
-                        "Send the {} grain bond to this address (`scruple send`). It goes to slot {slot}'s balance when the proposal is included; the sidechain counts it towards the peg-out amount, so only a failed proposal loses it.",
+                        "Send the {} grain bond to this address (`scruple send`). It goes to slot {slot}'s balance when the proposal is included and is paid back to the refund key's address with the bundle if it is approved, so only a failed proposal (or one without a refund key) loses it.",
                         scruple::drivechain::PROPOSAL_BOND
                     );
                     println!(

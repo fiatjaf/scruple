@@ -1808,6 +1808,16 @@ fn bundle_json(net: crate::params::Network, b: &Bundle) -> serde_json::Value {
     })
 }
 
+/// JSON of a candidate's bond refund: `{receiver, amount}`, or null without a refund key.
+fn bond_json(net: crate::params::Network, bond: &Option<Output>) -> serde_json::Value {
+    bond.as_ref().map_or(serde_json::Value::Null, |o| {
+        serde_json::json!({
+            "receiver": format_address_bech32m(net, o.addr_version, &o.addr_hash),
+            "amount": o.amount,
+        })
+    })
+}
+
 /// Drivechain peg RPCs. Deposit/propose register the tagged output with this node's miner and
 /// return its address (`1-of-N {K, keys.., refund_key}`, or `1-of-N {K, keys..}` without a refund
 /// key) that the user must pay (with any wallet) for the request to be swept.
@@ -1841,6 +1851,7 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                                     v["index"] = j.into();
                                     v["votes"] = cand.votes.into();
                                     v["height"] = cand.height.into();
+                                    v["bond"] = bond_json(net, &cand.bond);
                                     v
                                 }).collect::<Vec<_>>(),
                             })
@@ -1879,9 +1890,10 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                 "committed_state_hash": state.as_ref().map(|st| hex::encode(st.committed)),
                 "bootstrap_address": bootstrap_address,
                 "slots": slots,
-                "owed": state.as_ref().map(|st| st.owed.iter().map(|(i, b)| {
-                    let mut v = bundle_json(net, b);
-                    v["slot"] = (*i).into();
+                "owed": state.as_ref().map(|st| st.owed.iter().map(|o| {
+                    let mut v = bundle_json(net, &o.bundle);
+                    v["slot"] = o.slot.into();
+                    v["bond"] = bond_json(net, &o.bond);
                     v
                 }).collect::<Vec<_>>()).unwrap_or_default(),
                 "pending_requests": requests,
