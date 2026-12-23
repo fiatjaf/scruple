@@ -1818,11 +1818,11 @@ fn bond_json(net: crate::params::Network, bond: &Option<Output>) -> serde_json::
     })
 }
 
-/// Drivechain peg RPCs. Deposit/propose register the tagged output with this node's miner and
-/// return its address (`1-of-N {K, keys.., refund_key}`, or `1-of-N {K, keys..}` without a refund
-/// key) that the user must pay (with any wallet) for the request to be swept.
+/// Drivechain peg RPCs. Deposit/propose are stateless: they return the tagged output's address
+/// (`1-of-N {K, keys.., refund_key}`, or `1-of-N {K, keys..}` without a refund key), which the
+/// user must pay (with any wallet) and then announce (`drivechain_announce`) for it to be swept.
 fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Value) -> RpcResponse {
-    let mut c = ctx.chain.lock().unwrap();
+    let c = ctx.chain.lock().unwrap();
     let net = c.params.network;
     let addr = |h: &Hash32| format_address_bech32m(net, 2, h);
     let key_resp = |o: &TaggedOutput| {
@@ -1859,8 +1859,6 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                         .collect()
                 })
                 .unwrap_or_default();
-            let requests: Vec<serde_json::Value> =
-                c.drivechain_requests().iter().map(key_resp).collect();
             let treasury = state.as_ref().and_then(|st| st.treasury);
             let treasury_amount = treasury
                 .and_then(|op| c.get_utxo(&op))
@@ -1896,7 +1894,6 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                     v["bond"] = bond_json(net, &o.bond);
                     v
                 }).collect::<Vec<_>>()).unwrap_or_default(),
-                "pending_requests": requests,
             }))
         }
         "drivechain_deposit" => {
@@ -1915,9 +1912,7 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                 Ok(r) => r,
                 Err(e) => return err_resp(e),
             };
-            let output = TaggedKey::Deposit { slot, dest }.output(refund);
-            c.drivechain_register(output.clone());
-            ok_resp(key_resp(&output))
+            ok_resp(key_resp(&TaggedKey::Deposit { slot, dest }.output(refund)))
         }
         "drivechain_propose" => {
             let slot = match parse_drivechain_slot(params) {
@@ -1953,7 +1948,6 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                 Err(e) => return err_resp(e),
             };
             let output = TaggedOutput::withdraw(slot, &bundle, refund);
-            c.drivechain_register(output.clone());
             let mut resp = key_resp(&output);
             resp["bundle"] = bundle_json(net, &bundle);
             ok_resp(resp)
@@ -1962,38 +1956,43 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
     }
 }
 
-/// Relay an announcement of the output with `fake_keys` (and optional `refund_key`), or of every
-/// locally registered output, so every miner can sweep the confirmed outputs, not only this
-/// node's.
+/// Relay an announcement of the outputs of `requests: [{fake_keys, refund_key?}]` so every miner
+/// can sweep the confirmed ones. Requests with no confirmed, mature output are skipped.
 fn drivechain_announce(ctx: &Arc<NodeContext>, params: &serde_json::Value) -> RpcResponse {
+    let keys: Vec<TaggedOutput> = match params
+        .get("requests")
+        .and_then(|v| v.as_array())
+        .filter(|l| !l.is_empty())
+    {
+        Some(list) if list.len() > MAX_ADDR_HASH_FILTER => {
+            return err_resp(format!(
+                "'requests' exceeds maximum length ({} > {MAX_ADDR_HASH_FILTER})",
+                list.len()
+            ))
+        }
+        Some(list) => match list.iter().map(parse_fake_keys).collect() {
+            Ok(keys) => keys,
+            Err(e) => return err_resp(e),
+        },
+        None => return err_resp("missing 'requests' array of {fake_keys, refund_key?}"),
+    };
     let (res, tx, dsproofs) = {
         let mut c = ctx.chain.lock().unwrap();
-        let keys: Vec<TaggedOutput> = if params.get("fake_keys").is_some_and(|v| !v.is_null()) {
-            match parse_fake_keys(params) {
-                Ok(o) => vec![o],
-                Err(e) => return err_resp(e),
-            }
-        } else {
-            c.drivechain_requests().to_vec()
-        };
         let addrs: Vec<Hash32> = keys.iter().map(|k| k.address()).collect();
         let next_height = c.height() + 1;
         let maturity = c.params.coinbase_maturity;
-        let inputs: Vec<(OutPoint, Utxo, TaggedOutput)> = if addrs.is_empty() {
-            Vec::new()
-        } else {
-            c.utxos_for_addresses(&addrs)
-                .into_iter()
-                .filter(|(op, u)| {
-                    u.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
-                        && (!u.is_coinbase || next_height >= op.height.saturating_add(maturity))
-                })
-                .filter_map(|(op, u)| {
-                    let k = keys.iter().find(|k| k.address() == u.output.addr_hash)?;
-                    Some((op, u, k.clone()))
-                })
-                .collect()
-        };
+        let inputs: Vec<(OutPoint, Utxo, TaggedOutput)> = c
+            .utxos_for_addresses(&addrs)
+            .into_iter()
+            .filter(|(op, u)| {
+                u.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
+                    && (!u.is_coinbase || next_height >= op.height.saturating_add(maturity))
+            })
+            .filter_map(|(op, u)| {
+                let k = keys.iter().find(|k| k.address() == u.output.addr_hash)?;
+                Some((op, u, k.clone()))
+            })
+            .collect();
         if inputs.is_empty() {
             return err_resp("no confirmed, mature outputs pay the fake keys' address yet");
         }

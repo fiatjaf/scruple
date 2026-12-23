@@ -436,14 +436,14 @@ enum DrivechainAction {
         #[command(flatten)]
         wallet: DrivechainWallet,
     },
-    /// Announce funded deposits/proposals so every miner can sweep them, not only this node's
+    /// Announce a funded deposit/proposal so any miner can sweep it (`deposit`/`propose` print
+    /// the exact command)
     Announce {
         /// Fake key hex printed by `deposit`/`propose`, repeated for every key of a bundle
-        /// (default: every request registered here)
-        #[arg(long)]
+        #[arg(long, required = true)]
         key: Vec<String>,
         /// Refund key hex printed by `deposit`/`propose`, if it has one
-        #[arg(long, requires = "key")]
+        #[arg(long)]
         refund_key: Option<String>,
     },
     /// Take back a deposit/proposal output that no treasury tx has swept yet
@@ -893,13 +893,35 @@ fn print_drivechain_keys(v: &serde_json::Value) {
         println!("fake key:   {}", k.as_str().unwrap_or_default());
     }
     match v["refund_key"].as_str() {
-        Some(r) => {
-            println!("refund key: {r}");
-            println!(
-                "Until it is swept, `scruple drivechain refund --key <fake key>...` (every fake key) takes it back."
-            );
-        }
+        Some(r) => println!("refund key: {r}"),
         None => println!("No refund key: once funded, only a treasury tx can spend it."),
+    }
+}
+
+/// Print the commands that announce a new request once funded and, with a refund key, take it
+/// back with `wallet`. Nothing is stored anywhere, so these are what the user keeps. `conn` is
+/// the `scruple drivechain` connection flags to repeat.
+fn print_drivechain_commands(v: &serde_json::Value, conn: &str, wallet: &Path) {
+    let key_args: String = v["fake_keys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|k| k.as_str())
+        .map(|k| format!(" --key {k}"))
+        .collect();
+    let refund_key = v["refund_key"].as_str();
+    println!();
+    println!("Once the funding tx is confirmed, announce it so any miner can sweep it:");
+    println!(
+        "  scruple drivechain{conn} announce{key_args}{}",
+        refund_key.map_or(String::new(), |r| format!(" --refund-key {r}"))
+    );
+    if refund_key.is_some() {
+        println!("Until it is swept, this takes it back:");
+        println!(
+            "  scruple drivechain{conn} refund{key_args} --wallet {}",
+            wallet.display()
+        );
     }
 }
 
@@ -1067,12 +1089,6 @@ fn print_drivechain_info(v: &serde_json::Value) {
                 cand,
             );
         }
-    }
-    for r in v["pending_requests"].as_array().into_iter().flatten() {
-        println!(
-            "pending request:   {}",
-            r["address"].as_str().unwrap_or_default()
-        );
     }
 }
 
@@ -2853,6 +2869,21 @@ fn run() -> Result<(), String> {
             cookie,
             action,
         } => {
+            // The connection flags to repeat in the commands printed for later (a cookie given as a
+            // token, not a file, is left out).
+            let mut conn = String::new();
+            if let Some(n) = network {
+                conn += &format!(" --network {}", n.as_str());
+            }
+            if let Some(r) = &rpc {
+                conn += &format!(" --rpc {r}");
+            }
+            if data_dir != Path::new("./data") {
+                conn += &format!(" --data-dir {}", data_dir.display());
+            }
+            if let Some(c) = cookie.as_deref().filter(|c| Path::new(c).is_file()) {
+                conn += &format!(" --cookie {c}");
+            }
             let rpc = resolve_client_rpc_addr(rpc, network);
             let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
             let call = |method: &str, params: serde_json::Value| {
@@ -2868,6 +2899,7 @@ fn run() -> Result<(), String> {
                     no_refund,
                     wallet,
                 } => {
+                    let wallet_path = wallet.wallet.clone();
                     let refund_key = (!no_refund)
                         .then(|| wallet.fresh_refund_key())
                         .transpose()?;
@@ -2881,11 +2913,9 @@ fn run() -> Result<(), String> {
                     );
                     print_drivechain_keys(&v);
                     println!(
-                        "Send the deposit amount to this address (`scruple send`); this node's miner sweeps it into slot {slot} once confirmed."
+                        "Send the deposit amount to this address (`scruple send`); it is swept into slot {slot} once confirmed and announced."
                     );
-                    println!(
-                        "Once confirmed, run `scruple drivechain announce` so any miner can sweep it."
-                    );
+                    print_drivechain_commands(&v, &conn, &wallet_path);
                 }
                 DrivechainAction::Propose {
                     slot,
@@ -2893,6 +2923,7 @@ fn run() -> Result<(), String> {
                     no_refund,
                     wallet,
                 } => {
+                    let wallet_path = wallet.wallet.clone();
                     let refund_key = (!no_refund)
                         .then(|| wallet.fresh_refund_key())
                         .transpose()?;
@@ -2914,17 +2945,15 @@ fn run() -> Result<(), String> {
                         "Send the {} grain bond to this address (`scruple send`). It goes to slot {slot}'s balance when the proposal is included and is paid back to the refund key's address with the bundle if it is approved, so only a failed proposal (or one without a refund key) loses it.",
                         scruple::drivechain::PROPOSAL_BOND
                     );
-                    println!(
-                        "Once confirmed, run `scruple drivechain announce` so any miner can sweep it."
-                    );
+                    print_drivechain_commands(&v, &conn, &wallet_path);
                 }
                 DrivechainAction::Announce { key, refund_key } => {
-                    let params = if key.is_empty() {
-                        serde_json::json!({})
-                    } else {
-                        serde_json::json!({ "fake_keys": key, "refund_key": refund_key })
-                    };
-                    let v = call("drivechain_announce", params)?;
+                    let v = call(
+                        "drivechain_announce",
+                        serde_json::json!({
+                            "requests": [{ "fake_keys": key, "refund_key": refund_key }],
+                        }),
+                    )?;
                     println!(
                         "announcement tx: {}",
                         v["txid"].as_str().unwrap_or_default()

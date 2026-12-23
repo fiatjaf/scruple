@@ -198,6 +198,18 @@ fn addr_hash(v: &serde_json::Value) -> Hash32 {
     parse_address(v["address"].as_str().unwrap()).unwrap().1
 }
 
+/// Announce the requests returned by `drivechain_deposit`/`drivechain_propose`.
+fn announce(node: &Node, requests: &[&serde_json::Value]) -> serde_json::Value {
+    let requests: Vec<_> = requests
+        .iter()
+        .map(|r| serde_json::json!({ "fake_keys": r["fake_keys"], "refund_key": r["refund_key"] }))
+        .collect();
+    node.call(
+        "drivechain_announce",
+        serde_json::json!({ "requests": requests }),
+    )
+}
+
 fn slot(info: &serde_json::Value, i: usize) -> &serde_json::Value {
     &info["slots"][i]
 }
@@ -232,6 +244,23 @@ fn run_cli(args: &[&str]) -> String {
     stdout
 }
 
+/// The `scruple drivechain ... <action> ...` command the CLI printed for later.
+fn printed_command(stdout: &str, action: &str) -> String {
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("scruple drivechain") && l.contains(&format!(" {action} ")))
+        .unwrap_or_else(|| panic!("no {action} command in {stdout}"))
+        .to_string()
+}
+
+/// Run a printed command, with `extra` args appended.
+fn run_printed(cmd: &str, extra: &[&str]) -> String {
+    let mut args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+    args.extend(extra);
+    run_cli(&args)
+}
+
 fn cli_field<'a>(stdout: &'a str, label: &str) -> &'a str {
     stdout
         .lines()
@@ -259,7 +288,8 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     let user_refund = hex::encode(user_refund_pk);
     let bond_back = address_hash_from_pubkey(&user_refund_pk);
 
-    // Node A registers every request; node B only learns about them from announcements.
+    // Requests are only swept once announced: node A announces them, node B learns about them
+    // from the relayed announcements.
     let (a, a_p2p) = Node::start("a", params, vec![]);
     let (b, _) = Node::start("b", params, vec![a_p2p]);
     // Odd heights are mined by A, even heights by B, each casting its own votes.
@@ -305,7 +335,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
         ],
     );
     mine_next(&mut pow); // h5 (A)
-    let ann = a.call("drivechain_announce", serde_json::json!({}));
+    let ann = announce(&a, &[&dep0, &dep1]);
     wait_for_mempool(
         &b,
         hex::decode(ann["txid"].as_str().unwrap())
@@ -328,6 +358,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     let receiver = |b: u8| Output::new_v1([b; 32], 0).addr_hash;
     let (r0, r0b, r1) = (receiver(0xa0), receiver(0xab), receiver(0xa1));
     let mut bonds = Vec::new();
+    let mut proposals = Vec::new();
     for (slot_i, r, amount) in [
         (0, r0, 40_000_000u64),
         (0, r0b, 30_000_000),
@@ -342,10 +373,11 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
             }),
         );
         bonds.push(Output::new_v2(addr_hash(&v), 100_000));
+        proposals.push(v);
     }
     pay(&a, &b, &payer, 3, bonds);
     mine_next(&mut pow); // h21 (A)
-    let ann = a.call("drivechain_announce", serde_json::json!({}));
+    let ann = announce(&a, &proposals.iter().collect::<Vec<_>>());
     wait_for_mempool(
         &b,
         hex::decode(ann["txid"].as_str().unwrap())
@@ -430,7 +462,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     assert_eq!(a.info()["state_hash"], b.info()["state_hash"]);
 
     // Refund through the CLI: propose a two-receiver bundle with a refund key from a wallet, fund
-    // the bond, and take it back before A's miner (which registered the proposal) sweeps it.
+    // the bond, and take it back before anyone announces it.
     mine_next(&mut pow); // h41: plain block
     let wallet_dir = temp_dir("wallet");
     let wallet_path = wallet_dir.join("wallet.json");
@@ -474,26 +506,64 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
 
     let back = receiver(0xbb);
     let back_addr = format_address_bech32m(net, 1, &back);
-    let mut args = vec![
-        "drivechain",
-        "--rpc",
-        &a.rpc,
-        "--cookie",
-        &a.cookie,
-        "refund",
-    ];
-    for k in &fake_keys {
-        args.extend(["--key", k]);
-    }
-    args.extend(["--to", &back_addr, "--wallet", wallet_arg]);
-    let out = run_cli(&args);
+    let refund_cmd = printed_command(&out, "refund");
+    assert!(
+        fake_keys
+            .iter()
+            .all(|k| refund_cmd.contains(&format!("--key {k}")))
+            && refund_cmd.ends_with(&format!("--wallet {wallet_arg}")),
+        "{refund_cmd}"
+    );
+    let out = run_printed(&refund_cmd, &["--cookie", &a.cookie, "--to", &back_addr]);
     assert!(out.starts_with("refund tx:"), "{out}");
-    mine_next(&mut pow); // h43 (A): the refund wins over A's own sweep
+    mine_next(&mut pow); // h43 (A)
     for node in [&a, &b] {
         assert!(node.utxos(proposal).is_empty());
         let paid = node.utxos(back);
         assert_eq!(paid.len(), 1);
         assert!(paid[0].amount > 150_000);
         assert!(candidate_amounts(&node.info(), 2).is_empty());
+    }
+
+    // Deposit through the CLI, then announce it with the command it printed (nothing is stored).
+    let dest3 = "d3".repeat(32);
+    let out = run_cli(&[
+        "drivechain",
+        "--rpc",
+        &a.rpc,
+        "--cookie",
+        &a.cookie,
+        "deposit",
+        "--slot",
+        "3",
+        "--dest",
+        &dest3,
+        "--wallet",
+        wallet_arg,
+    ]);
+    let deposit = parse_address(cli_field(&out, "deposit address:"))
+        .unwrap()
+        .1;
+    let announce_cmd = printed_command(&out, "announce");
+    assert!(
+        announce_cmd.contains(&format!("--key {}", cli_field(&out, "fake key:")))
+            && announce_cmd.contains(&format!("--refund-key {}", cli_field(&out, "refund key:"))),
+        "{out}"
+    );
+    pay(&a, &b, &payer, 5, vec![Output::new_v2(deposit, 1_000_000)]);
+    mine_next(&mut pow); // h44 (B): funded
+    let out = run_printed(&announce_cmd, &["--cookie", &a.cookie]);
+    assert_eq!(out.matches("announced output:").count(), 1, "{out}");
+    wait_for_mempool(
+        &b,
+        hex::decode(cli_field(&out, "announcement tx:"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    mine_next(&mut pow); // h45 (A)
+    for node in [&a, &b] {
+        assert!(node.utxos(deposit).is_empty());
+        assert_eq!(slot(&node.info(), 3)["balance"], 1_000_000);
     }
 }
