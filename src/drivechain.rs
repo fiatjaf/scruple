@@ -1112,8 +1112,9 @@ pub struct PendingInput {
 
 /// Build (and sign with `K`) the treasury tx for a block at `height` on top of `prev`, sweeping
 /// `pending` and casting `votes`. Being swept counts as a candidate's first upvote, so a proposal
-/// is only swept if its slot's vote is an upvote on that very bundle. Returns `None` when there is nothing to do or no
-/// treasury yet.
+/// is only swept if its slot's vote is an upvote on that very bundle. If several outputs propose
+/// it, only the first is swept, so the others can still get their bonds back. Returns `None` when
+/// there is nothing to do or no treasury yet.
 pub fn build_treasury_tx(
     params: &NetworkParams,
     prev: &DrivechainState,
@@ -1138,8 +1139,7 @@ pub fn build_treasury_tx(
         ..Default::default()
     };
     let mut chosen: Vec<&PendingInput> = Vec::new();
-    // In the order the tx spends them, so a bundle's bond is its first input's, as validation
-    // sees it.
+    // In a fixed order, whatever order the outputs were learned in.
     let mut pending: Vec<&PendingInput> = pending.iter().collect();
     pending.sort_by_key(|p| p.outpoint);
     for p in pending {
@@ -1150,16 +1150,14 @@ pub fn build_treasury_tx(
             if votes[i] != LocalVote::Up(bundle.id()) || p.utxo.output.amount < PROPOSAL_BOND {
                 continue;
             }
-            // The slot's vote names one bundle, so `new` never holds another.
             let new = &mut ti.candidates[i];
-            if new.is_empty() {
-                if base.slots[i].candidates.iter().any(|c| c.bundle == bundle)
-                    || downvoted.slots[i].candidates.len() >= MAX_CANDIDATES
-                {
-                    continue;
-                }
-                new.push((bundle, bond_refund(p.output.refund, p.utxo.output.amount)));
+            if !new.is_empty()
+                || base.slots[i].candidates.iter().any(|c| c.bundle == bundle)
+                || downvoted.slots[i].candidates.len() >= MAX_CANDIDATES
+            {
+                continue;
             }
+            new.push((bundle, bond_refund(p.output.refund, p.utxo.output.amount)));
         }
         ti.deposits[i] = ti.deposits[i].checked_add(p.utxo.output.amount)?;
         chosen.push(p);

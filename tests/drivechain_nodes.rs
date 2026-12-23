@@ -393,11 +393,42 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     // votes it down, B votes it up.
     *a_votes.borrow_mut() = serde_json::json!([up(0, 1), { "slot": 1, "vote": "down" }]);
     *b_votes.borrow_mut() = serde_json::json!([up(0, 0), up(1, 2)]);
+    // B sees the announced proposals, and whom they pay, before including any.
+    let pending = |node: &Node| {
+        let mut v: Vec<(u64, u64, String, bool)> = node.info()["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                assert_eq!(p["bond"]["amount"], 100_000);
+                (
+                    p["slot"].as_u64().unwrap(),
+                    p["amount"].as_u64().unwrap(),
+                    p["receivers"][0]["receiver"].as_str().unwrap().to_string(),
+                    p["live"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let to = |r: &Hash32| format_address_bech32m(net, 1, r);
+    let rival = (0, 30_000_000, to(&r0b), false);
+    assert_eq!(
+        pending(&b),
+        [
+            rival.clone(),
+            (0, 40_000_000, to(&r0), false),
+            (1, 20_000_000, to(&r1), false)
+        ]
+    );
     mine_next(&mut pow); // h22 (B)
+    assert_eq!(pending(&a), [rival]);
     let info = b.info();
     assert_eq!(candidate_amounts(&info, 0), [(40_000_000, 1)]);
     assert_eq!(candidate_amounts(&info, 1), [(20_000_000, 1)]);
     mine_next(&mut pow); // h23 (A)
+    assert!(pending(&a).is_empty());
     let info = b.info();
     assert_eq!(
         candidate_amounts(&info, 0),

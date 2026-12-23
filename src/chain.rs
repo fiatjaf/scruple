@@ -2389,17 +2389,11 @@ impl ChainState {
         Ok(())
     }
 
-    /// Build the miner's treasury tx for the next block, casting `votes`, if there is anything
-    /// to do.
-    fn build_drivechain_tx(
-        &self,
-        next_height: u64,
-        votes: &[LocalVote; SLOTS],
-    ) -> Option<Transaction> {
-        let base = self.drivechain_next_base()?;
-        let treasury_utxo = self.store.get_utxo(&base.treasury?).ok().flatten()?;
-        // Outputs registered locally plus every one announced in the mempool. Outputs that a
-        // mempool tx is refunding to their creator are left alone.
+    /// The deposit and candidate outputs a treasury tx in the next block could sweep, by outpoint:
+    /// those registered locally plus every one announced in the mempool, if confirmed and mature.
+    /// Outputs that a mempool tx is refunding to their creator are left alone.
+    pub fn drivechain_pending(&self) -> Result<Vec<PendingInput>, ChainError> {
+        let next_height = self.tip_entry.height + 1;
         let mut keys: Vec<TaggedOutput> = self.drivechain_requests.clone();
         let mut refunding: HashSet<OutPoint> = HashSet::new();
         for entry in self.mempool.values() {
@@ -2417,7 +2411,7 @@ impl ChainState {
         let addrs: Vec<Hash32> = keys.iter().map(|k| k.address()).collect();
         let mut pending = Vec::new();
         if !addrs.is_empty() {
-            for (op, utxo) in self.try_utxos_for_addresses(&addrs).ok()? {
+            for (op, utxo) in self.try_utxos_for_addresses(&addrs)? {
                 if utxo.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1
                     || refunding.contains(&op)
                     || (utxo.is_coinbase
@@ -2436,6 +2430,20 @@ impl ChainState {
                 });
             }
         }
+        pending.sort_by_key(|p| p.outpoint);
+        Ok(pending)
+    }
+
+    /// Build the miner's treasury tx for the next block, casting `votes`, if there is anything
+    /// to do.
+    fn build_drivechain_tx(
+        &self,
+        next_height: u64,
+        votes: &[LocalVote; SLOTS],
+    ) -> Option<Transaction> {
+        let base = self.drivechain_next_base()?;
+        let treasury_utxo = self.store.get_utxo(&base.treasury?).ok().flatten()?;
+        let pending = self.drivechain_pending().ok()?;
         drivechain::build_treasury_tx(
             &self.params,
             &base,

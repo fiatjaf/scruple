@@ -1872,6 +1872,30 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                         .is_none()
                         .then(|| addr(&drivechain::initial_state().treasury_address()))
                 });
+            let pending = match c.drivechain_pending() {
+                Ok(p) => p,
+                Err(e) => return err_resp(e.to_string()),
+            };
+            // Announced proposals a miner can include by upvoting their bundle.
+            let proposals: Vec<serde_json::Value> = pending
+                .iter()
+                .filter(|p| p.utxo.output.amount >= drivechain::PROPOSAL_BOND)
+                .filter_map(|p| {
+                    let (slot, bundle) = (p.output.slot()?, p.output.bundle()?);
+                    let live = state.as_ref().is_some_and(|st| {
+                        st.slots[slot].candidates.iter().any(|x| x.bundle == bundle)
+                    });
+                    let mut v = bundle_json(net, &bundle);
+                    v["slot"] = slot.into();
+                    v["outpoint"] = serde_json::json!(p.outpoint);
+                    v["bond"] = bond_json(
+                        net,
+                        &drivechain::bond_refund(p.output.refund, p.utxo.output.amount),
+                    );
+                    v["live"] = live.into();
+                    Some(v)
+                })
+                .collect();
             ok_resp(serde_json::json!({
                 "period_blocks": c.params.drivechain_period,
                 "threshold": c.params.drivechain_threshold,
@@ -1886,6 +1910,7 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                 "committed_state_hash": state.as_ref().map(|st| hex::encode(st.committed)),
                 "bootstrap_address": bootstrap_address,
                 "slots": slots,
+                "proposals": proposals,
                 "owed": state.as_ref().map(|st| st.owed.iter().map(|o| {
                     let mut v = bundle_json(net, &o.bundle);
                     v["slot"] = o.slot.into();

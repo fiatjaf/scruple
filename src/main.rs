@@ -405,7 +405,7 @@ impl DrivechainWallet {
 
 #[derive(Subcommand)]
 enum DrivechainAction {
-    /// Show the treasury, per-slot balances, live peg-out candidates and this node's votes
+    /// Show the treasury, per-slot balances, live peg-out candidates and announced proposals
     Info,
     /// Get the address that deposits into a sidechain slot (fund it with `scruple send`)
     Deposit {
@@ -1087,6 +1087,14 @@ fn print_drivechain_info(v: &serde_json::Value) {
                 cand,
             );
         }
+    }
+    for p in v["proposals"].as_array().into_iter().flatten() {
+        let status = if p["live"] == true {
+            "same bundle as a live candidate"
+        } else {
+            "not included yet"
+        };
+        print_drivechain_bundle(&format!("proposal (slot {}, {status})", p["slot"]), p);
     }
 }
 

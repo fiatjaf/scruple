@@ -1212,3 +1212,69 @@ fn late_proposals_get_a_full_window_and_hopeless_ones_are_kicked() {
     assert_eq!(st.slots[0].balance, 2 * 150_000 - 20_000);
     assert!(chain.utxos_for_addresses(&[ignored.addr_hash]).is_empty());
 }
+
+#[test]
+fn only_one_output_is_swept_per_bundle_so_the_others_can_be_refunded() {
+    let mut pow = RandomXEngine::new();
+    let mut chain = ChainState::new_in_memory(devnet());
+    let m = miner();
+    for _ in 0..3 {
+        mine(&mut chain, &m, &mut pow);
+    }
+    let receiver = Output::new_v1([0xab; 32], 15_000);
+    let cand = TaggedKey::Withdraw {
+        slot: 0,
+        receiver: receiver.clone(),
+    };
+    // The same bundle proposed by two people, one of them twice.
+    let (pk1, _) = generate_keypair_from_seed([0x21; 32]);
+    let (pk2, sk2) = generate_keypair_from_seed([0x22; 32]);
+    let outs = [cand.output(Some(pk1)), cand.output(Some(pk2))];
+    let tx = spend(
+        &chain,
+        &m,
+        coinbase_op(1),
+        vec![
+            Output::new_v2(initial_state().treasury_address(), 10_000),
+            Output::new_v2(outs[0].address(), 150_000),
+            Output::new_v2(outs[1].address(), 160_000),
+            Output::new_v2(outs[1].address(), 170_000),
+        ],
+        5_000,
+    );
+    chain.add_to_mempool(tx).unwrap();
+    mine(&mut chain, &m, &mut pow); // h4: funded
+    for o in &outs {
+        chain.drivechain_register(o.clone());
+    }
+    assert_eq!(chain.drivechain_pending().unwrap().len(), 3);
+
+    set_vote(0, up(&receiver));
+    mine(&mut chain, &m, &mut pow); // h5: one is swept
+    mine(&mut chain, &m, &mut pow); // h6: upvoted, and the others still wait
+    let st = chain.drivechain_state().unwrap();
+    assert_eq!(st.slots[0].candidates.len(), 1);
+    assert_eq!(st.slots[0].candidates[0].votes, 2);
+    let bond = st.slots[0].candidates[0].bond.clone().unwrap();
+    assert_eq!(st.slots[0].balance, bond.amount);
+    let left = chain.drivechain_pending().unwrap();
+    assert_eq!(left.len(), 2);
+
+    // An unswept one can still be taken back.
+    let mine_back = left.iter().find(|p| p.output == outs[1]).unwrap();
+    let refund = scruple::drivechain::build_refund(
+        &[(
+            mine_back.outpoint,
+            mine_back.utxo.clone(),
+            mine_back.output.clone(),
+        )],
+        &[(pk2, sk2)],
+        Output::new_v1([0xde; 32], 0),
+        1,
+    )
+    .unwrap();
+    chain.add_to_mempool(refund).unwrap();
+    assert_eq!(chain.drivechain_pending().unwrap().len(), 1);
+    mine(&mut chain, &m, &mut pow); // h7
+    assert_eq!(chain.utxos_for_addresses(&[[0xde; 32]]).len(), 1);
+}
