@@ -2569,10 +2569,14 @@ impl NodeContext {
         self.shutdown.load(Ordering::Relaxed)
     }
 
+    /// Validate and insert a block, logging it with the drivechain votes it cast and what it did
+    /// to the drivechain state. `source` is the tag of the log line.
     fn add_block_raw(
         &self,
         block: Block,
+        source: &str,
     ) -> Result<(u64, bool, Vec<Hash32>, Vec<Transaction>), ChainError> {
+        let hash = block.header.block_hash();
         // Phase 1 (brief `chain` lock only): run cheap header checks, duplicate check, and the
         // `LowWorkSideBranch` gate BEFORE touching RandomX or locking `p2p_pow`.
         let prepared = {
@@ -2598,7 +2602,39 @@ impl NodeContext {
         let (height, became_tip) = chain.add_block_with_verified_pow(block, verified_pow, None)?;
         let confirmed = chain.take_confirmed_txids();
         let requeued = chain.take_reorg_requeued_txs();
+        let reports = chain.take_block_reports();
+        drop(chain);
+
+        // In a reorg, the blocks that were waiting on the winning branch come first.
+        for r in reports.iter().filter(|r| r.hash != hash) {
+            eprintln!(
+                "[{source}] reorg connected block height={} hash={}..{}",
+                r.height,
+                hex::encode(&r.hash[..6]),
+                r.votes_suffix()
+            );
+            r.print_events();
+        }
+        let report = reports.iter().find(|r| r.hash == hash);
+        eprintln!(
+            "[{source}] accepted block height={height} hash={}.. (tip={became_tip}){}",
+            hex::encode(&hash[..6]),
+            report.map_or(String::new(), |r| r.votes_suffix())
+        );
+        if let Some(r) = report {
+            r.print_events();
+        }
         Ok((height, became_tip, confirmed, requeued))
+    }
+
+    /// Log the drivechain deposits and peg-out proposals `tx` announces, if any.
+    pub(crate) fn log_announcement(&self, tx: &Transaction) {
+        if crate::drivechain::announced_keys(tx).is_some() {
+            let chain = self.chain.lock().unwrap();
+            crate::drivechain_log::print_announcement(chain.params.network, tx, |op| {
+                chain.get_utxo(op)
+            });
+        }
     }
 
     fn finish_block_dandelion(&self, confirmed_txids: &[Hash32], requeued_txs: &[Transaction]) {
@@ -2619,7 +2655,7 @@ impl NodeContext {
     /// pruning confirmed transactions from the Dandelion++ stem pool and fluff-relaying
     /// any reorg-requeued mempool transactions.
     pub fn add_block_validated(&self, block: Block) -> Result<(u64, bool), ChainError> {
-        let (height, became_tip, confirmed, requeued) = self.add_block_raw(block)?;
+        let (height, became_tip, confirmed, requeued) = self.add_block_raw(block, "miner")?;
         self.finish_block_dandelion(&confirmed, &requeued);
         Ok((height, became_tip))
     }
@@ -2628,7 +2664,7 @@ impl NodeContext {
     /// to peers BEFORE fluff-relaying any reorg-requeued transactions so peers update their
     /// UTXO set first.
     pub fn submit_local_block(&self, block: Block) -> Result<(u64, bool), ChainError> {
-        let (height, became_tip, confirmed, requeued) = self.add_block_raw(block.clone())?;
+        let (height, became_tip, confirmed, requeued) = self.add_block_raw(block.clone(), "rpc")?;
         if became_tip {
             self.broadcast_block_except(&block, Some(height), None);
         }
@@ -4988,7 +5024,7 @@ fn handle_frame(
                 }
             }
 
-            match ctx.add_block_raw(block.clone()) {
+            match ctx.add_block_raw(block.clone(), "p2p") {
                 Ok((h, became_tip, confirmed, requeued)) => {
                     accept_block_and_drain(
                         ctx, session_id, &block, block_hash, h, became_tip, &confirmed, &requeued,
@@ -5242,6 +5278,7 @@ fn handle_frame(
                         "[p2p] accepted tx {}.. (fee={fee}, dandelion={phase})",
                         hex::encode(&id[..6])
                     );
+                    ctx.log_announcement(&tx);
                     ctx.relay_tx_internal(&tx, !is_fluff, Some(session_id));
                 }
                 Err(ChainError::InvalidTx(msg)) => {
@@ -5474,10 +5511,6 @@ fn accept_block_and_drain(
             }
         }
     }
-    eprintln!(
-        "[p2p] accepted block height={first_height} hash={}.. (tip={first_became_tip})",
-        hex::encode(&first_hash[..6])
-    );
     if first_became_tip && first_height >= header_h {
         ctx.broadcast_block_except(first_block, Some(first_height), Some(session_id));
     }
@@ -5491,7 +5524,7 @@ fn accept_block_and_drain(
             .unwrap()
             .take_pending_children(&parent_hash);
         for (child_hash, entry) in children {
-            match ctx.add_block_raw(entry.block.clone()) {
+            match ctx.add_block_raw(entry.block.clone(), "p2p") {
                 Ok((h, became_tip, confirmed, requeued)) => {
                     let cur_header_h = ctx.chain.lock().unwrap().header_height();
                     {
@@ -10106,7 +10139,7 @@ mod tests {
             .find_reorg_path_calls
             .store(0, Ordering::SeqCst);
         let err_gen = ctx
-            .add_block_raw(genesis_fork_block)
+            .add_block_raw(genesis_fork_block, "p2p")
             .expect_err("deep genesis low-work side branch must be rejected");
         assert!(
             matches!(err_gen, ChainError::LowWorkSideBranch { fork_depth: 10 }),
@@ -10142,7 +10175,7 @@ mod tests {
 
         ctx.p2p_pow.lock().unwrap().computed.clear();
         let err = ctx
-            .add_block_raw(side_block)
+            .add_block_raw(side_block, "p2p")
             .expect_err("deep low-work side branch must be rejected");
         assert!(
             matches!(err, ChainError::LowWorkSideBranch { fork_depth: 9 }),

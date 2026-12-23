@@ -1761,7 +1761,7 @@ fn parse_template_options(
 }
 
 /// Parse the optional `refund_key` param: the creator's 83-byte pubkey that can take a tagged
-/// output back until it is swept.
+/// output back until it is added to the drivechain state.
 fn parse_refund_key(params: &serde_json::Value) -> Result<Option<[u8; PK_LEN]>, String> {
     let Some(h) = params.get("refund_key").and_then(|v| v.as_str()) else {
         return Ok(None);
@@ -1820,7 +1820,8 @@ fn bond_json(net: crate::params::Network, bond: &Option<Output>) -> serde_json::
 
 /// Drivechain peg RPCs. Deposit/propose are stateless: they return the tagged output's address
 /// (`1-of-N {K, keys.., refund_key}`, or `1-of-N {K, keys..}` without a refund key), which the
-/// user must pay (with any wallet) and then announce (`drivechain_announce`) for it to be swept.
+/// user must pay (with any wallet) and then announce (`drivechain_announce`) for it to be
+/// added to the drivechain state.
 fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Value) -> RpcResponse {
     let c = ctx.chain.lock().unwrap();
     let net = c.params.network;
@@ -1980,7 +1981,7 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
 }
 
 /// Relay an announcement of the outputs of `requests: [{fake_keys, refund_key?}]` so every miner
-/// can sweep the confirmed ones. Requests with no confirmed, mature output are skipped.
+/// can include the confirmed ones. Requests with no confirmed, mature output are skipped.
 fn drivechain_announce(ctx: &Arc<NodeContext>, params: &serde_json::Value) -> RpcResponse {
     let keys: Vec<TaggedOutput> = match params
         .get("requests")
@@ -2032,6 +2033,7 @@ fn drivechain_announce(ctx: &Arc<NodeContext>, params: &serde_json::Value) -> Rp
     }
     match res {
         Ok((txid, _)) => {
+            ctx.log_announcement(&tx);
             ctx.relay_tx(&tx, true);
             ok_resp(serde_json::json!({
                 "txid": hex::encode(txid),

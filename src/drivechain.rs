@@ -14,13 +14,14 @@
 //! - Its outputs are exactly the new treasury plus the payouts of the approved peg-outs.
 //! - No transaction may pay the plain `K` address. A tx spending tagged outputs to plain `K` is
 //!   an "announcement": never valid in a block, it is relayed only so that every miner learns
-//!   the tagged keys from its auth and can sweep those outputs into its own treasury tx.
+//!   the tagged keys from its auth and can include those outputs in its own treasury tx,
+//!   which adds them to the drivechain state.
 //! - Each slot holds up to `MAX_CANDIDATES` peg-out candidates (bundles, identified by their
 //!   hash). A block votes per slot
 //!   (abstain, down on all, or up on one, which is down on the others). Including a new candidate
 //!   is the slot's vote: up on it, down on the others. Votes are not written
 //!   anywhere: nodes try every combination (at most `5^6`) until the new treasury address matches.
-//! - Each candidate has its own voting window, starting at the block that sweeps it. It is
+//! - Each candidate has its own voting window, starting at the block that includes it. It is
 //!   approved as soon as it reaches the threshold, and kicked once it can't reach it in the
 //!   blocks it has left, or when it is at 0 votes and `KICK_AGE` blocks old.
 //! - The state advances on every block, treasury tx or not: every block starts by approving the
@@ -51,9 +52,10 @@ pub const MAX_CANDIDATES: usize = 3;
 pub const MAX_BUNDLE: usize = MAX_MULTISIG_KEYS - 2;
 /// A candidate at 0 votes is dropped once it is this many blocks old.
 pub const KICK_AGE: u64 = 10;
-/// Minimum amount of a peg-out candidate output. It is credited to the slot balance when swept,
-/// and if the bundle is approved the slot pays it back to the candidate's refund key alongside
-/// the bundle (see [`Candidate::bond`]), so only a failed proposal loses it.
+/// Minimum amount of a peg-out candidate output. It is credited to the slot balance when it is
+/// added to the drivechain state, and if the bundle is approved the slot pays it back to the
+/// candidate's refund key alongside the bundle (see [`Candidate::bond`]), so only a failed
+/// proposal loses it.
 pub const PROPOSAL_BOND: u64 = 100_000;
 
 /// 4-byte tag prefixing a fake key that proposes a peg-out candidate.
@@ -89,8 +91,8 @@ pub enum Vote {
 
 /// A miner's vote on a slot, as asked for in a block template. `Up` names the candidate by its
 /// bundle id, since indices shift as candidates come and go; while that
-/// candidate is not live, the miner sweeps the bundle's proposal, which downvotes the others, or
-/// abstains if it can't.
+/// candidate is not live, the miner adds the bundle's proposal to the drivechain state, which
+/// downvotes the others, or abstains if it can't.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum LocalVote {
     #[default]
@@ -225,7 +227,7 @@ impl TaggedKey {
 
     /// Parse a revealed key. Returns `None` for anything that is not a canonical tagged key
     /// (unknown tag, slot `>= SLOTS`, unsupported receiver version, zero amount, non-zero
-    /// padding), so every parsed withdraw/deposit key is one the treasury tx can sweep.
+    /// padding), so every parsed withdraw/deposit key is one the treasury tx can include.
     pub fn parse(k: &[u8; PK_LEN]) -> Option<Self> {
         let tag: [u8; 4] = k[..4].try_into().unwrap();
         if tag != TAG_S && k[4] as usize >= SLOTS {
@@ -289,7 +291,7 @@ impl TaggedKey {
 }
 
 /// The key set of a tagged output: `1-of-N {K, keys..}`, or `1-of-N {K, keys.., refund}` whose
-/// creator can take it back by signing with `refund` until a treasury tx sweeps it.
+/// creator can take it back by signing with `refund` until a treasury tx includes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaggedOutput {
     /// One `DC_D` or `DC_S` key, or the `DC_W` keys of a bundle (one slot, sorted by receiver).
@@ -361,7 +363,7 @@ impl TaggedOutput {
         Some(Bundle { receivers })
     }
 
-    /// Whether this is a deposit or peg-out candidate, which only the treasury tx may sweep.
+    /// Whether this is a deposit or peg-out candidate, which only the treasury tx may include.
     pub fn is_restricted(&self) -> bool {
         self.slot().is_some()
     }
@@ -530,16 +532,16 @@ fn build_spend(
 }
 
 /// A pending peg-out: the bundle of who gets paid how much, its current vote count, and the
-/// height of the block that swept it.
+/// height of the block that added it to the drivechain state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub bundle: Bundle,
     pub votes: u32,
     pub height: u64,
-    /// The bond paid back if the bundle is approved: the whole candidate output that swept it
-    /// first, to its refund key's single-sig address (`None` without a refund key). It is not
+    /// The bond paid back if the bundle is approved: the whole output that first added it to
+    /// the state, to its refund key's single-sig address (`None` without a refund key). It is not
     /// part of the bundle id, so anyone can propose a bundle and get their own bond back, nor of
-    /// the state hash: every node reads it from the sweeping tx and votes can't change it.
+    /// the state hash: every node reads it from the treasury tx and votes can't change it.
     pub bond: Option<Output>,
 }
 
@@ -596,7 +598,7 @@ impl Owed {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Slot {
     pub balance: u64,
-    /// At most `MAX_CANDIDATES`, in the order they were swept.
+    /// At most `MAX_CANDIDATES`, in the order they were added.
     pub candidates: Vec<Candidate>,
 }
 
@@ -762,7 +764,7 @@ impl DrivechainState {
 
     /// Approve every candidate that has reached the threshold and can be paid, with its bond, from
     /// its slot: move the payout from the slot balance to `owed`. Its rivals stay.
-    fn approve_winners(&mut self, params: &NetworkParams) {
+    pub(crate) fn approve_winners(&mut self, params: &NetworkParams) {
         for (slot, s) in self.slots.iter_mut().enumerate() {
             let (balance, owed) = (&mut s.balance, &mut self.owed);
             s.candidates.retain(|c| {
@@ -1110,11 +1112,11 @@ pub struct PendingInput {
     pub output: TaggedOutput,
 }
 
-/// Build (and sign with `K`) the treasury tx for a block at `height` on top of `prev`, sweeping
-/// `pending` and casting `votes`. Being swept counts as a candidate's first upvote, so a proposal
-/// is only swept if its slot's vote is an upvote on that very bundle. If several outputs propose
-/// it, only the first is swept, so the others can still get their bonds back. Returns `None` when
-/// there is nothing to do or no treasury yet.
+/// Build (and sign with `K`) the treasury tx for a block at `height` on top of `prev`, adding
+/// `pending` to the drivechain state and casting `votes`. Being included counts as a candidate's
+/// first upvote, so a proposal is only included if its slot's vote is an upvote on that very
+/// bundle. If several outputs propose it, only the first is included, so the others can still get
+/// their bonds back. Returns `None` when there is nothing to do or no treasury yet.
 pub fn build_treasury_tx(
     params: &NetworkParams,
     prev: &DrivechainState,
@@ -1500,18 +1502,18 @@ mod tests {
             height,
             bond: None,
         };
-        for swept in [0, 7, period - 1, period, 1_000] {
+        for height in [0, 7, period - 1, period, 1_000] {
             // Upvoted in every one of its last `threshold - votes` blocks it would just make it.
             for votes in [1, 5, threshold - 1] {
-                let last_chance = swept + period - 1 - u64::from(threshold - votes);
-                let c = cand(1, votes, swept);
-                assert!(!c.is_hopeless(&params, last_chance), "{swept} {votes}");
-                assert!(c.is_hopeless(&params, last_chance + 1), "{swept} {votes}");
+                let last_chance = height + period - 1 - u64::from(threshold - votes);
+                let c = cand(1, votes, height);
+                assert!(!c.is_hopeless(&params, last_chance), "{height} {votes}");
+                assert!(c.is_hopeless(&params, last_chance + 1), "{height} {votes}");
             }
             // With the votes but not the balance, it stays until its window is over.
-            let c = cand(1, threshold, swept);
-            assert!(!c.is_hopeless(&params, swept + period - 1));
-            assert!(c.is_hopeless(&params, swept + period));
+            let c = cand(1, threshold, height);
+            assert!(!c.is_hopeless(&params, height + period - 1));
+            assert!(c.is_hopeless(&params, height + period));
         }
 
         // Approval needs the votes and the balance, and leaves the rivals alone.

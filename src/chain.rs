@@ -16,6 +16,7 @@ use crate::crypto::{
 use crate::drivechain::{
     self, DrivechainState, LocalVote, PendingInput, TaggedKey, TaggedOutput, SLOTS,
 };
+use crate::drivechain_log::{self, BlockReport};
 use crate::mergemine::MergeMineCommitment;
 use crate::params::{
     is_supported_addr_version, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1,
@@ -465,7 +466,9 @@ pub struct ChainState {
     clock_skew_warnings: u64,
     reorg_requeued_txs: Vec<Transaction>,
     newly_confirmed_txids: Vec<Hash32>,
-    /// Drivechain deposit/candidate outputs this node's miner can sweep into the treasury tx
+    /// What the last added block, and any it reconnected, did to the drivechain state.
+    block_reports: Vec<BlockReport>,
+    /// Drivechain deposit/candidate outputs this node's miner can add to the drivechain state
     /// (candidates only when upvoted).
     drivechain_requests: Vec<TaggedOutput>,
 
@@ -477,7 +480,8 @@ pub struct ChainState {
 #[derive(Debug, Clone, Default)]
 pub struct TemplateOptions {
     /// Votes on each drivechain slot's peg-out candidates, cast in the treasury tx. An upvote on
-    /// an announced bundle that is not live yet sweeps it into the slot, if there is room.
+    /// an announced bundle that is not live yet adds it to the drivechain state, if
+    /// the slot has room.
     pub votes: [LocalVote; SLOTS],
     /// Merge-mining commitment carried by the coinbase.
     pub merge_mine: Option<MergeMineCommitment>,
@@ -641,6 +645,7 @@ impl ChainState {
             clock_skew_warnings: 0,
             reorg_requeued_txs: Vec::new(),
             newly_confirmed_txids: Vec::new(),
+            block_reports: Vec::new(),
             drivechain_requests: Vec::new(),
             #[cfg(test)]
             find_reorg_path_calls: AtomicU64::new(0),
@@ -1515,6 +1520,30 @@ impl ChainState {
         out
     }
 
+    /// What the last added block did to the drivechain state, for the log: one report per block it
+    /// connected to the active chain, lowest first (several in a reorg, none if it isn't the tip).
+    pub fn take_block_reports(&mut self) -> Vec<BlockReport> {
+        std::mem::take(&mut self.block_reports)
+    }
+
+    fn block_report(
+        &self,
+        height: u64,
+        hash: Hash32,
+        block: &Block,
+        undo: &BlockUndo,
+    ) -> BlockReport {
+        drivechain_log::report_block(
+            &self.params,
+            height,
+            hash,
+            block,
+            &undo.spent,
+            undo.drivechain_before.as_ref(),
+            undo.drivechain.as_ref(),
+        )
+    }
+
     /// Drain non-coinbase txids newly confirmed on the active chain (covering both normal tip
     /// extensions and reorg-connected fork blocks), deduplicated, for Dandelion stem-pool cleanup.
     pub fn take_confirmed_txids(&mut self) -> Vec<Hash32> {
@@ -2351,7 +2380,7 @@ impl ChainState {
         self.drivechain_state()
     }
 
-    /// Ask the local miner to sweep the outputs paying `key.address()` into the treasury tx.
+    /// Ask the local miner to add the outputs paying `key.address()` to the drivechain state.
     pub fn drivechain_register(&mut self, key: TaggedOutput) {
         const MAX_DRIVECHAIN_REQUESTS: usize = 256;
         if self.drivechain_requests.contains(&key) {
@@ -2369,7 +2398,7 @@ impl ChainState {
 
     /// Non-consensus: treasury txs are built by miners in their templates, never relayed. The
     /// only relayed txs touching tagged outputs are announcements, which are kept in the mempool
-    /// (never in templates) so miners can read the tagged keys and sweep them.
+    /// (never in templates) so miners can read the tagged keys and include them.
     fn check_mempool_drivechain(&self, tx: &Transaction) -> Result<(), ChainError> {
         let reveals_restricted = tx
             .auth
@@ -2389,7 +2418,7 @@ impl ChainState {
         Ok(())
     }
 
-    /// The deposit and candidate outputs a treasury tx in the next block could sweep, by outpoint:
+    /// The deposit and candidate outputs the next block's treasury tx could include, by outpoint:
     /// those registered locally plus every one announced in the mempool, if confirmed and mature.
     /// Outputs that a mempool tx is refunding to their creator are left alone.
     pub fn drivechain_pending(&self) -> Result<Vec<PendingInput>, ChainError> {
@@ -4192,6 +4221,8 @@ impl ChainState {
 
         let mut disconnected_txs: Vec<Transaction> = Vec::new();
         let mut confirmed_txids: Vec<Hash32> = Vec::new();
+        let mut block_reports: Vec<BlockReport> = Vec::new();
+        self.block_reports.clear();
         let mut staged_only = false;
         let active_update = if extends_tip {
             // Fast path: directly extend the active tip with zero UTXO cloning.
@@ -4213,6 +4244,7 @@ impl ChainState {
                 }
             };
             if became_tip {
+                block_reports.push(self.block_report(height, hash, &block, &undo));
                 confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
                 let (utxos_removed, utxos_added) = overlay.into_diff();
                 let txindex_update = if self.txindex {
@@ -4336,6 +4368,7 @@ impl ChainState {
                         }
                     };
                     if became_tip {
+                        block_reports.push(self.block_report(sh, *shash, &sblk, &su));
                         confirmed_txids.extend(Self::confirmed_txids_in_block(&sblk));
                         if self.txindex {
                             for (i, tx) in sblk.transactions.iter().enumerate() {
@@ -4365,6 +4398,7 @@ impl ChainState {
                     }
                 };
                 if became_tip {
+                    block_reports.push(self.block_report(height, hash, &block, &new_undo));
                     confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
                     if self.txindex {
                         for (i, tx) in block.transactions.iter().enumerate() {
@@ -4444,6 +4478,7 @@ impl ChainState {
         }
         if became_tip {
             self.tip_entry = stored_entry.into();
+            self.block_reports = block_reports;
             self.rejected_nonstandard_wtxids.clear();
             self.rejected_nonstandard_wtxid_order.clear();
             self.rejected_nonstandard_multisig_addrs.clear();

@@ -1,5 +1,5 @@
 //! Two devnet nodes connected over P2P, driven through their RPCs and the `scruple drivechain`
-//! CLI: sidechain deposits, peg-out proposals announced by one node and swept by the other, a
+//! CLI: sidechain deposits, peg-out proposals announced by one node and included by the other, a
 //! round of votes where one candidate is withdrawn and the others fail, and a refund.
 
 use std::fs;
@@ -214,7 +214,7 @@ fn slot(info: &serde_json::Value, i: usize) -> &serde_json::Value {
     &info["slots"][i]
 }
 
-/// `(amount, votes)` of a slot's candidates, largest first: the order they are swept in follows
+/// `(amount, votes)` of a slot's candidates, largest first: the order they are included in follows
 /// their funding outputs, which depends on their addresses.
 fn candidate_amounts(info: &serde_json::Value, i: usize) -> Vec<(u64, u64)> {
     let mut v: Vec<(u64, u64)> = slot(info, i)["candidates"]
@@ -288,7 +288,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     let user_refund = hex::encode(user_refund_pk);
     let bond_back = address_hash_from_pubkey(&user_refund_pk);
 
-    // Requests are only swept once announced: node A announces them, node B learns about them
+    // Requests are only included once announced: node A announces them, node B learns about them
     // from the relayed announcements.
     let (a, a_p2p) = Node::start("a", params, vec![]);
     let (b, _) = Node::start("b", params, vec![a_p2p]);
@@ -315,7 +315,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     assert!(b.info()["treasury_outpoint"].is_object());
 
     // Sidechain deposits: 0.6 XSL into slot 0 and 0.3 XSL into slot 1, funded at h5, announced
-    // by A and swept by B at h6.
+    // by A and included by B at h6.
     let dep0 = a.call(
         "drivechain_deposit",
         serde_json::json!({ "slot": 0, "dest": "d0".repeat(32), "refund_key": user_refund }),
@@ -352,7 +352,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
 
     // Proposals can go in at any height: two competing peg-outs from
     // slot 0 and one from slot 1, each funded with the bond at h21. The rival in slot 0 is
-    // announced separately, as no miner can sweep both in one block.
+    // announced separately, as no miner can include both in one block.
     while a.height() < 20 {
         mine_next(&mut pow);
     }
@@ -389,7 +389,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
         );
     }
     let up = |slot: usize, proposal: usize| serde_json::json!({ "slot": slot, "vote": "up", "bundle": proposals[proposal]["bundle"]["bundle"] });
-    // B sweeps the proposals it votes for at h22, and A the rival at h23. Slot 1 is contested: A
+    // B includes the proposals it votes for at h22, and A the rival at h23. Slot 1 is contested: A
     // votes it down, B votes it up.
     *a_votes.borrow_mut() = serde_json::json!([up(0, 1), { "slot": 1, "vote": "down" }]);
     *b_votes.borrow_mut() = serde_json::json!([up(0, 0), up(1, 2)]);

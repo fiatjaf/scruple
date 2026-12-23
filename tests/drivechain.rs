@@ -113,6 +113,15 @@ fn mine(chain: &mut ChainState, m: &Miner, pow: &mut RandomXEngine) {
     mine_to(chain, ADDR_VERSION_SQISIGN_L1, m.addr, pow);
 }
 
+/// The votes and events logged for the last added block.
+fn logged(chain: &mut ChainState) -> (String, Vec<String>) {
+    let mut reports = chain.take_block_reports();
+    assert_eq!(reports.len(), 1);
+    let r = reports.remove(0);
+    assert_eq!((r.height, r.hash), (chain.height(), chain.tip_hash()));
+    (r.votes, r.events)
+}
+
 /// Mine the node's template with its treasury tx left out. It pays no fee, so the coinbase still
 /// adds up.
 fn mine_skipping_treasury(chain: &mut ChainState, m: &Miner, pow: &mut RandomXEngine) {
@@ -191,6 +200,10 @@ fn drivechain_full_lifecycle_on_devnet() {
     mine(&mut chain, &m, &mut pow);
     let st = chain.drivechain_state().unwrap();
     let treasury = st.treasury.expect("treasury bootstrapped");
+    assert_eq!(
+        logged(&mut chain),
+        (String::new(), vec!["treasury created".to_string()])
+    );
     assert_eq!(treasury.height, 4);
     assert_eq!(chain.get_utxo(&treasury).unwrap().output.amount, 10_000);
 
@@ -226,10 +239,23 @@ fn drivechain_full_lifecycle_on_devnet() {
     // The proposal output is sitting in the UTXO set; nothing else moved the treasury yet.
     assert_eq!(chain.drivechain_state().unwrap().treasury, Some(treasury));
 
-    // Height 7: deposit (coinbase@5) matures and the proposal (height 6) is confirmed: both swept.
+    // Height 7: deposit (coinbase@5) matures and the proposal (height 6) is confirmed:
+    // both included.
     set_vote(2, up(&receiver));
     mine(&mut chain, &m, &mut pow);
     let st = chain.drivechain_state().unwrap();
+    let id = hex::encode(single(&receiver).id());
+    let (votes, events) = logged(&mut chain);
+    assert_eq!(votes, format!("2:up:{}..(1/10)", &id[..12]));
+    let dest = "d5".repeat(32);
+    assert_eq!(
+        events[0],
+        format!("deposit: slot=2 amount=100000000 dest={dest}")
+    );
+    assert!(events[1].starts_with(&format!(
+        "peg-out proposal included: slot=2 bundle={id} total=40000000 pays="
+    )));
+    assert_eq!(events.len(), 2);
     // The deposit plus the proposal's bond.
     assert_eq!(st.slots[2].balance, 100_000_000 + 200_000);
     let c = &st.slots[2].candidates[0];
@@ -244,7 +270,7 @@ fn drivechain_full_lifecycle_on_devnet() {
 
     // Spending a candidate output outside the treasury tx is rejected by the mempool...
     let cand_op = chain.utxos_for_addresses(&[cand.address()]);
-    assert!(cand_op.is_empty(), "swept");
+    assert!(cand_op.is_empty(), "included");
 
     // Heights 8..=16: upvote every block up to the threshold.
     while chain.height() < 16 {
@@ -254,8 +280,16 @@ fn drivechain_full_lifecycle_on_devnet() {
     assert_eq!(st.slots[2].candidates[0].votes, 1 + 9);
     assert!(chain.utxos_for_addresses(&[receiver.addr_hash]).is_empty());
 
+    assert_eq!(
+        logged(&mut chain),
+        (format!("2:up:{}..(10/10)", &id[..12]), vec![])
+    );
+
     // Height 17: the peg-out is approved at once, and must be paid by the treasury tx.
     mine(&mut chain, &m, &mut pow);
+    let (votes, events) = logged(&mut chain);
+    assert_eq!((votes.as_str(), events.len()), ("", 1));
+    assert!(events[0].starts_with(&format!("peg-out paid: slot=2 bundle={id} ")));
     let st = chain.drivechain_state().unwrap();
     assert!(st.slots[2].candidates.is_empty());
     assert_eq!(st.slots[2].balance, 60_200_000);
@@ -286,7 +320,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     chain.add_to_mempool(tx).unwrap();
     mine(&mut chain, &m, &mut pow); // h4
 
-    // Proposal funded at h5, swept at h6.
+    // Proposal funded at h5, included at h6.
     let cand = TaggedKey::Withdraw {
         slot: 0,
         receiver: Output::new_v1([0xab; 32], 1_000),
@@ -323,7 +357,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     };
     chain.drivechain_register(cand.output(None));
     set_vote(0, up(receiver));
-    mine(&mut chain, &m, &mut pow); // h6: swept, votes = 1
+    mine(&mut chain, &m, &mut pow); // h6: included, votes = 1
     set_vote(0, LocalVote::Abstain);
     let st = chain.drivechain_state().unwrap();
     assert_eq!(st.slots[0].candidates[0].votes, 1);
@@ -387,7 +421,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     let st = chain.drivechain_state().unwrap();
     assert_eq!(st.slots[0].candidates[0].votes, 0);
 
-    // Two more proposals for the slot are swept next to it, each in a block that upvotes it.
+    // Two more proposals for the slot are included next to it, each in a block that upvotes it.
     let rival_receiver = Output::new_v1([0xcd; 32], 2_000);
     let rival = TaggedKey::Withdraw {
         slot: 0,
@@ -413,7 +447,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     chain.add_to_mempool(tx).unwrap();
     mine(&mut chain, &m, &mut pow); // h9: funded
     set_vote(0, up(&rival_receiver));
-    mine(&mut chain, &m, &mut pow); // h10: only the rival is swept
+    mine(&mut chain, &m, &mut pow); // h10: only the rival is included
     let st = chain.drivechain_state().unwrap();
     let votes: Vec<(u32, u64)> = st.slots[0]
         .candidates
@@ -422,7 +456,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
         .collect();
     assert_eq!(votes, [(0, 6), (1, 10)]);
 
-    // A fourth one waits while the slot is full, and is not swept with less than the bond.
+    // A fourth one waits while the slot is full, and is not included with less than the bond.
     let last_receiver = Output::new_v1([0xef; 32], 3_000);
     let third = TaggedKey::Withdraw {
         slot: 0,
@@ -446,7 +480,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     );
     chain.add_to_mempool(tx).unwrap();
     set_vote(0, up(&filler_receiver));
-    mine(&mut chain, &m, &mut pow); // h11: funded, and the filler swept
+    mine(&mut chain, &m, &mut pow); // h11: funded, and the filler included
     set_vote(0, up(&last_receiver));
     set_vote(1, up(&last_receiver));
     mine(&mut chain, &m, &mut pow); // h12: upvoted, but no room or not enough bond
@@ -480,7 +514,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     assert_eq!(live, [(2_000, 3 - 1), (2_500, 0), (3_000, 1)]);
     assert!(st.slots[1].candidates.is_empty());
     assert_eq!(chain.utxos_for_addresses(&[cheap.address()]).len(), 1);
-    // Every swept bond went to slot 0.
+    // Every included bond went to slot 0.
     assert_eq!(st.slots[0].balance, 4 * 200_000);
 }
 
@@ -523,7 +557,7 @@ fn drivechain_state_follows_reorgs() {
     }
     let treasury_h4 = a.drivechain_state().unwrap().treasury.unwrap();
 
-    // `a` sweeps the deposit at h7; `b` ignores it and builds a longer branch.
+    // `a` includes the deposit at h7; `b` ignores it and builds a longer branch.
     a.drivechain_register(depo.output(None));
     mine(&mut a, &m, &mut pow);
     assert_eq!(a.drivechain_state().unwrap().slots[1].balance, 100_000_000);
@@ -533,6 +567,9 @@ fn drivechain_state_follows_reorgs() {
     for h in 7..=8 {
         a.add_block(b.get_block_by_height(h).unwrap(), &mut pow)
             .unwrap();
+        // The side block reports nothing until the reorg connects it.
+        let heights: Vec<u64> = a.take_block_reports().iter().map(|r| r.height).collect();
+        assert_eq!(heights, if h == 7 { vec![] } else { vec![7, 8] });
     }
     assert_eq!(a.tip_hash(), b.tip_hash());
     let st = a.drivechain_state().unwrap();
@@ -540,13 +577,13 @@ fn drivechain_state_follows_reorgs() {
     assert_eq!(st.slots[1].balance, 0);
     assert_eq!(st.treasury, Some(treasury_h4));
 
-    // The deposit output is unspent again on the winning branch and gets swept next block.
+    // The deposit output is unspent again on the winning branch and gets included next block.
     mine(&mut a, &m, &mut pow);
     assert_eq!(a.drivechain_state().unwrap().slots[1].balance, 100_000_000);
 }
 
 #[test]
-fn drivechain_announcements_let_any_miner_sweep() {
+fn drivechain_announcements_let_any_miner_include_outputs() {
     let params = devnet();
     let mut pow = RandomXEngine::new();
     let mut chain = ChainState::new_in_memory(params);
@@ -587,7 +624,7 @@ fn drivechain_announcements_let_any_miner_sweep() {
     );
     chain.add_to_mempool(tx).unwrap();
     mine(&mut chain, &m, &mut pow); // h5
-    mine(&mut chain, &m, &mut pow); // h6: nothing swept without the keys
+    mine(&mut chain, &m, &mut pow); // h6: nothing included without the keys
     assert_eq!(
         chain
             .utxos_for_addresses(&[cand.address(), depo.address()])
@@ -654,7 +691,7 @@ fn drivechain_announcements_let_any_miner_sweep() {
         !chain.mempool_contains(&ann.txid()),
         "conflicting announcement evicted"
     );
-    // The deposit was swept without a vote, but not the proposal.
+    // The deposit was included without a vote, but not the proposal.
     assert!(st.slots[1].candidates.is_empty());
 
     // Announced on its own, the proposal waits until a miner upvotes that very bundle.
@@ -686,7 +723,7 @@ fn drivechain_announcements_let_any_miner_sweep() {
 }
 
 #[test]
-fn drivechain_refund_path_lets_the_creator_take_back_unswept_outputs() {
+fn drivechain_refund_path_lets_the_creator_take_back_outputs_not_yet_included() {
     use scruple::drivechain::{build_announcement, build_refund};
     let params = devnet();
     let mut pow = RandomXEngine::new();
@@ -752,13 +789,13 @@ fn drivechain_refund_path_lets_the_creator_take_back_unswept_outputs() {
         other => panic!("expected drivechain rejection, got {other:?}"),
     }
 
-    // The creator's refund is relayed, and a miner that would sweep the output leaves it alone.
+    // The creator's refund is relayed, and a miner that would include the output leaves it alone.
     chain.drivechain_register(refunded.clone());
     let dest = Output::new_v1([0xde; 32], 0);
     let refund = build_refund(&[utxo_of(&chain, &refunded)], &secrets, dest.clone(), 1).unwrap();
     chain.add_to_mempool(refund).unwrap();
 
-    // The other proposal is announced and swept as usual, with its refund key.
+    // The other proposal is announced and included as usual, with its refund key.
     let ann = build_announcement(&[utxo_of(&chain, &kept)]).unwrap();
     chain.add_to_mempool(ann).unwrap();
     set_vote(0, up(&Output::new_v1([0xa1; 32], 1_000)));
@@ -812,7 +849,7 @@ fn drivechain_state_survives_a_restart() {
         mine(&mut chain, &m, &mut pow); // h4: treasury and proposal funded
         chain.drivechain_register(cand.output(None));
         set_vote(4, up(&receiver));
-        mine(&mut chain, &m, &mut pow); // h5: swept
+        mine(&mut chain, &m, &mut pow); // h5: included
         mine(&mut chain, &m, &mut pow); // h6: upvoted
         chain.drivechain_state().unwrap()
     };
@@ -894,6 +931,9 @@ fn peg_outs_are_approved_at_the_threshold_even_without_a_treasury_tx() {
     // h17 doesn't move the treasury, yet the winner is approved and owed: its amount leaves the
     // slot balance and it is no longer a candidate.
     mine_skipping_treasury(&mut chain, &m, &mut pow);
+    let (_, events) = logged(&mut chain);
+    assert_eq!(events.len(), 1);
+    assert!(events[0].starts_with("peg-out approved, to be paid by the next treasury tx: slot=2"));
     let st = chain.drivechain_state().unwrap();
     assert_eq!(st.treasury, Some(treasury));
     assert!(st.slots[2].candidates.is_empty());
@@ -955,9 +995,11 @@ fn peg_outs_are_approved_at_the_threshold_even_without_a_treasury_tx() {
     // Stalling longer changes nothing: the debt waits for the next treasury tx, which pays it.
     for _ in 0..6 {
         mine_skipping_treasury(&mut chain, &m, &mut pow);
+        assert!(logged(&mut chain).1.is_empty(), "only logged once");
     }
     assert_eq!(chain.drivechain_state().unwrap().owed.len(), 1);
     mine(&mut chain, &m, &mut pow); // h24
+    assert!(logged(&mut chain).1[0].starts_with("peg-out paid: slot=2"));
     let st = chain.drivechain_state().unwrap();
     assert!(st.owed.is_empty());
     assert_eq!(st.slots[2].balance, 60_200_000);
@@ -1003,7 +1045,7 @@ fn stale_candidates_are_kicked_without_a_treasury_tx() {
     chain.add_to_mempool(tx).unwrap();
     mine(&mut chain, &m, &mut pow); // h5: funded
     set_vote(0, up(&receiver));
-    mine(&mut chain, &m, &mut pow); // h6: swept with 1 vote
+    mine(&mut chain, &m, &mut pow); // h6: included with 1 vote
     set_vote(0, LocalVote::Down);
     mine(&mut chain, &m, &mut pow); // h7: down to 0
     set_vote(0, LocalVote::Abstain);
@@ -1011,7 +1053,7 @@ fn stale_candidates_are_kicked_without_a_treasury_tx() {
     assert_eq!(st.slots[0].candidates[0].votes, 0);
     let treasury = st.treasury;
 
-    // Nothing to vote or sweep: these blocks carry no treasury tx, yet the candidate is dropped
+    // Nothing to vote or include: these blocks carry no treasury tx, yet the candidate is dropped
     // at height 6 + KICK_AGE all the same.
     while chain.height() < 15 {
         mine(&mut chain, &m, &mut pow);
@@ -1081,7 +1123,7 @@ fn bundled_peg_outs_are_announced_voted_and_paid_together() {
         .candidates
         .is_empty());
 
-    // h7: its announcement reveals all three keys, and the miner sweeps it as one candidate.
+    // h7: its announcement reveals all three keys, and the miner includes it as one candidate.
     let inputs: Vec<_> = chain
         .utxos_for_addresses(&[out.address()])
         .into_iter()
@@ -1158,13 +1200,13 @@ fn late_proposals_get_a_full_window_and_hopeless_ones_are_kicked() {
         chain.add_to_mempool(tx).unwrap();
     };
 
-    // Swept at h6 and never voted on again: it keeps its first vote, so it isn't stale, but after h17
-    // its window has 8 blocks left (h18..=h25), not enough for the 9 votes it lacks.
+    // Included at h6 and never voted on again: it keeps its first vote, so it isn't stale, but
+    // after h17 its window has 8 blocks left (h18..=h25), not enough for the 9 votes it lacks.
     let ignored = Output::new_v1([0xab; 32], 15_000);
     propose(&mut chain, &ignored, 2);
     mine(&mut chain, &m, &mut pow); // h5: funded
     set_vote(0, up(&ignored));
-    mine(&mut chain, &m, &mut pow); // h6: swept
+    mine(&mut chain, &m, &mut pow); // h6: included
     set_vote(0, LocalVote::Abstain);
     while chain.height() < 16 {
         mine(&mut chain, &m, &mut pow);
@@ -1179,18 +1221,22 @@ fn late_proposals_get_a_full_window_and_hopeless_ones_are_kicked() {
         (1, 6)
     );
     let treasury = st.treasury;
+    assert_eq!(logged(&mut chain), ("0:abstain".to_string(), vec![]));
     mine(&mut chain, &m, &mut pow); // h17
+    let (_, events) = logged(&mut chain);
+    assert_eq!(events.len(), 1);
+    assert!(events[0].starts_with("peg-out dropped, can't reach the threshold anymore: slot=0"));
     let st = chain.drivechain_state().unwrap();
     assert!(st.slots[0].candidates.is_empty());
     assert_eq!(st.treasury, treasury, "kicked without a treasury tx");
 
-    // Swept at h19, right before a multiple of the window length: its votes keep counting past
+    // Included at h19, right before a multiple of the window length: its votes keep counting past
     // it, and it is paid right after reaching the threshold at h28.
     let late = Output::new_v1([0xcd; 32], 20_000);
     propose(&mut chain, &late, 3);
     mine(&mut chain, &m, &mut pow); // h18: funded
     set_vote(0, up(&late));
-    mine(&mut chain, &m, &mut pow); // h19: swept
+    mine(&mut chain, &m, &mut pow); // h19: included
     while chain.height() < 28 {
         mine(&mut chain, &m, &mut pow);
     }
@@ -1214,7 +1260,7 @@ fn late_proposals_get_a_full_window_and_hopeless_ones_are_kicked() {
 }
 
 #[test]
-fn only_one_output_is_swept_per_bundle_so_the_others_can_be_refunded() {
+fn only_one_output_is_included_per_bundle_so_the_others_can_be_refunded() {
     let mut pow = RandomXEngine::new();
     let mut chain = ChainState::new_in_memory(devnet());
     let m = miner();
@@ -1250,7 +1296,7 @@ fn only_one_output_is_swept_per_bundle_so_the_others_can_be_refunded() {
     assert_eq!(chain.drivechain_pending().unwrap().len(), 3);
 
     set_vote(0, up(&receiver));
-    mine(&mut chain, &m, &mut pow); // h5: one is swept
+    mine(&mut chain, &m, &mut pow); // h5: one is included
     mine(&mut chain, &m, &mut pow); // h6: upvoted, and the others still wait
     let st = chain.drivechain_state().unwrap();
     assert_eq!(st.slots[0].candidates.len(), 1);
@@ -1260,7 +1306,7 @@ fn only_one_output_is_swept_per_bundle_so_the_others_can_be_refunded() {
     let left = chain.drivechain_pending().unwrap();
     assert_eq!(left.len(), 2);
 
-    // An unswept one can still be taken back.
+    // One that was not included can still be taken back.
     let mine_back = left.iter().find(|p| p.output == outs[1]).unwrap();
     let refund = scruple::drivechain::build_refund(
         &[(

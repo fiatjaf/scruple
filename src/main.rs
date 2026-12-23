@@ -415,7 +415,7 @@ enum DrivechainAction {
         /// 64-char hex sidechain destination the deposit is credited to
         #[arg(long)]
         dest: String,
-        /// Don't let a wallet key take the deposit back before it is swept
+        /// Don't let a wallet key take the deposit back before it is added to the drivechain state
         #[arg(long)]
         no_refund: bool,
         #[command(flatten)]
@@ -430,14 +430,14 @@ enum DrivechainAction {
         /// is voted on and paid together
         #[arg(long = "pay", required = true, value_parser = parse_pay_spec)]
         receivers: Vec<serde_json::Value>,
-        /// Don't let a wallet key take the bond back before it is swept
+        /// Don't let a wallet key take the bond back before it is added to the drivechain state
         #[arg(long)]
         no_refund: bool,
         #[command(flatten)]
         wallet: DrivechainWallet,
     },
-    /// Announce a funded deposit/proposal so any miner can sweep it (`deposit`/`propose` print
-    /// the exact command)
+    /// Announce a funded deposit/proposal so any miner can add it to the drivechain state
+    /// (`deposit`/`propose` print the exact command)
     Announce {
         /// Fake key hex printed by `deposit`/`propose`, repeated for every key of a bundle
         #[arg(long, required = true)]
@@ -446,7 +446,7 @@ enum DrivechainAction {
         #[arg(long)]
         refund_key: Option<String>,
     },
-    /// Take back a deposit/proposal output that no treasury tx has swept yet
+    /// Take back a deposit/proposal output that isn't in the drivechain state yet
     Refund {
         /// Fake key hex printed by `deposit`/`propose`, repeated for every key of a bundle
         #[arg(long, required = true)]
@@ -911,13 +911,15 @@ fn print_drivechain_commands(v: &serde_json::Value, conn: &str, wallet: &Path) {
         .collect();
     let refund_key = v["refund_key"].as_str();
     println!();
-    println!("Once the funding tx is confirmed, announce it so any miner can sweep it:");
+    println!(
+        "Once the funding tx is confirmed, announce it so any miner can add it to the drivechain state:"
+    );
     println!(
         "  scruple drivechain{conn} announce{key_args}{}",
         refund_key.map_or(String::new(), |r| format!(" --refund-key {r}"))
     );
     if refund_key.is_some() {
-        println!("Until it is swept, this takes it back:");
+        println!("Until it is added to the drivechain state, this takes it back:");
         println!(
             "  scruple drivechain{conn} refund{key_args} --wallet {}",
             wallet.display()
@@ -925,8 +927,8 @@ fn print_drivechain_commands(v: &serde_json::Value, conn: &str, wallet: &Path) {
     }
 }
 
-/// Build the wallet's refund of every unswept output paying `fake_keys` with one of its keys as
-/// the refund key.
+/// Build the wallet's refund of every output paying `fake_keys` that isn't in the drivechain state
+/// yet and has one of its keys as the refund key.
 fn build_drivechain_refund(
     rpc: &str,
     cookie: &str,
@@ -974,7 +976,7 @@ fn build_drivechain_refund(
         .collect();
     if inputs.is_empty() {
         return Err(
-            "no unswept output pays these fake keys with a refund key from this wallet".into(),
+            "no output still outside the drivechain state pays these fake keys with a refund key from this wallet".into(),
         );
     }
     let to = match to {
@@ -2919,7 +2921,7 @@ fn run() -> Result<(), String> {
                     );
                     print_drivechain_keys(&v);
                     println!(
-                        "Send the deposit amount to this address (`scruple send`); it is swept into slot {slot} once confirmed and announced."
+                        "Send the deposit amount to this address (`scruple send`); it is added to the drivechain state, in slot {slot}, once confirmed and announced."
                     );
                     print_drivechain_commands(&v, &conn, &wallet_path);
                 }

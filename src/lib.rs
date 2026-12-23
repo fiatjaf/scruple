@@ -2,6 +2,7 @@ pub mod chain;
 pub mod codec;
 pub mod crypto;
 pub mod drivechain;
+pub mod drivechain_log;
 pub mod ecash;
 pub mod idle;
 pub mod mergemine;
