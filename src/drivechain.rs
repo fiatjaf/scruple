@@ -11,19 +11,21 @@
 //!   in the spending auth. A deposit has one `DC_D` key; a candidate is a bundle of up to
 //!   `MAX_BUNDLE` receivers, one `DC_W` key each, that are voted on and paid together. Spending a
 //!   tagged output anywhere else is invalid, except by its creator signing with `refund`.
-//! - Its outputs are exactly the new treasury plus the payouts owed at a period rollover.
+//! - Its outputs are exactly the new treasury plus the payouts of the approved peg-outs.
 //! - No transaction may pay the plain `K` address. A tx spending tagged outputs to plain `K` is
 //!   an "announcement": never valid in a block, it is relayed only so that every miner learns
 //!   the tagged keys from its auth and can sweep those outputs into its own treasury tx.
 //! - Each slot holds up to `MAX_CANDIDATES` peg-out candidates (bundles, identified by their
 //!   hash). A block votes per slot
-//!   (abstain, down on all, or up on one, which is down on the others), and candidates at 0
-//!   votes that are `KICK_AGE` blocks old are dropped. Votes are not written anywhere: nodes try
-//!   every combination (at most `4^6`) until the new treasury address matches.
-//! - The state advances on every block, treasury tx or not: the first block of a new period
-//!   approves the winners (moving their amounts from the slot balances to `owed`) and clears the
-//!   candidates, and every block ends by kicking stale candidates. The next treasury tx must pay
-//!   everything `owed`.
+//!   (abstain, down on all, or up on one, which is down on the others). Votes are not written
+//!   anywhere: nodes try every combination (at most `5^6`) until the new treasury address matches.
+//! - Each candidate has its own voting window, starting at the block that sweeps it. It is
+//!   approved as soon as it reaches the threshold, and kicked once it can't reach it in the
+//!   blocks it has left, or when it is at 0 votes and `KICK_AGE` blocks old.
+//! - The state advances on every block, treasury tx or not: every block starts by approving the
+//!   candidates that reached the threshold (moving their amounts from the slot balances to
+//!   `owed`) and ends by kicking the hopeless ones. The next treasury tx must pay everything
+//!   `owed`.
 
 use std::sync::OnceLock;
 
@@ -43,7 +45,7 @@ use crate::types::{OutPoint, Output, Transaction, TxAuth, Utxo};
 /// Number of fixed sidechain slots.
 pub const SLOTS: usize = 6;
 /// Live peg-out candidates a slot can hold at once.
-pub const MAX_CANDIDATES: usize = 2;
+pub const MAX_CANDIDATES: usize = 3;
 /// Most receivers in one peg-out bundle: with `K` and a refund key they fill a multisig.
 pub const MAX_BUNDLE: usize = MAX_MULTISIG_KEYS - 2;
 /// A candidate at 0 votes is dropped once it is this many blocks old.
@@ -539,12 +541,33 @@ pub struct Candidate {
     pub bond: Option<Output>,
 }
 
+impl Candidate {
+    /// Height of the block that ends the voting window: only votes in earlier blocks count, and
+    /// at its start the candidate has its last chance to be approved.
+    pub fn deadline(&self, params: &NetworkParams) -> u64 {
+        self.height.saturating_add(params.drivechain_period)
+    }
+
+    /// Whether the candidate is to be dropped once the block at `height` has voted: it is stale
+    /// (at 0 votes and `KICK_AGE` blocks old), it can't reach the threshold even if upvoted in
+    /// every block it has left, or its window is over (it had the votes, but its slot never had
+    /// the balance).
+    fn is_hopeless(&self, params: &NetworkParams, height: u64) -> bool {
+        let deadline = self.deadline(params);
+        let blocks_left = deadline.saturating_sub(height.saturating_add(1));
+        (self.votes == 0 && height >= self.height.saturating_add(KICK_AGE))
+            || u64::from(self.votes).saturating_add(blocks_left)
+                < u64::from(params.drivechain_threshold)
+            || height >= deadline
+    }
+}
+
 /// The output paying a candidate's bond back to its refund key.
 pub fn bond_refund(refund: Option<[u8; PK_LEN]>, amount: u64) -> Option<Output> {
     refund.map(|p| Output::new_v1(address_hash_from_pubkey(&p), amount))
 }
 
-/// A peg-out approved at a rollover and not paid yet: the slot it came from, its bundle and the
+/// A peg-out approved and not paid yet: the slot it came from, its bundle and the
 /// proposer's bond refund (see [`Candidate::bond`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owed {
@@ -578,12 +601,10 @@ pub struct Slot {
 /// Full drivechain state after a block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrivechainState {
-    /// Voting period the candidates belong to (`height / period`).
-    pub period: u64,
     /// The canonical treasury UTXO, once bootstrapped.
     pub treasury: Option<OutPoint>,
     pub slots: [Slot; SLOTS],
-    /// Peg-outs approved at a rollover and not paid yet. Their amounts are already out of the
+    /// Peg-outs approved and not paid yet. Their amounts are already out of the
     /// slot balances; the next treasury tx must pay all of their receivers and bonds.
     pub owed: Vec<Owed>,
     /// The state hash the treasury's address commits to: this state's hash as of the last
@@ -594,7 +615,7 @@ pub struct DrivechainState {
 
 impl DrivechainState {
     /// Hash committed to by the `DC_S` fake key: everything a vote can influence plus the
-    /// balances. The period, treasury outpoint and `owed` (always empty right after a treasury
+    /// balances. The treasury outpoint and `owed` (always empty right after a treasury
     /// tx, which is when the hash is committed) are tracked locally and not committed.
     pub fn hash(&self) -> Hash32 {
         let mut enc = Encoder::new();
@@ -633,7 +654,6 @@ impl DrivechainState {
     }
 
     pub fn encode(&self, enc: &mut Encoder) {
-        enc.write_u64_le(self.period);
         match &self.treasury {
             None => enc.write_u8(0),
             Some(op) => {
@@ -656,25 +676,29 @@ impl DrivechainState {
     }
 
     pub fn decode(dec: &mut Decoder<'_>) -> CodecResult<Self> {
-        Self::decode_versioned(dec, true, true, true)
+        Self::decode_versioned(dec, true, true, true, false)
     }
 
     /// Decode a state, with `owed` and `committed` or (`with_owed == false`) in the format
     /// written before they existed, when the state only changed in treasury txs. Without
     /// `with_bundles`, every candidate and owed payout is a single receiver; without
-    /// `with_bonds`, none has a bond.
+    /// `with_bonds`, none has a bond. `with_period` states start with the number of the global
+    /// voting period that existed before each candidate had its own window; it is ignored.
     pub fn decode_versioned(
         dec: &mut Decoder<'_>,
         with_owed: bool,
         with_bundles: bool,
         with_bonds: bool,
+        with_period: bool,
     ) -> CodecResult<Self> {
         let read_bundle = if with_bundles {
             Bundle::decode
         } else {
             Bundle::decode_single
         };
-        let period = dec.read_u64_le()?;
+        if with_period {
+            dec.read_u64_le()?;
+        }
         let treasury = match dec.read_u8()? {
             0 => None,
             _ => Some(OutPoint::decode(dec)?),
@@ -706,7 +730,7 @@ impl DrivechainState {
         let mut committed = None;
         if with_owed {
             let n = dec.read_u8()? as usize;
-            if n > SLOTS {
+            if n > SLOTS * MAX_CANDIDATES {
                 return Err(CodecError::OutOfBounds(format!(
                     "{n} owed drivechain payouts"
                 )));
@@ -725,7 +749,6 @@ impl DrivechainState {
             committed = Some(dec.read_array::<32>()?);
         }
         let mut state = Self {
-            period,
             treasury,
             slots,
             owed,
@@ -735,43 +758,28 @@ impl DrivechainState {
         Ok(state)
     }
 
-    /// For each slot, its most-voted candidate (the earliest on a tie) if it passed the threshold
-    /// in a finished period and can be paid, with its bond, from the slot.
-    fn approved_payouts(&self, params: &NetworkParams) -> Vec<Owed> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                let c = s
-                    .candidates
-                    .iter()
-                    .reduce(|best, c| if c.votes > best.votes { c } else { best })?;
+    /// Approve every candidate that has reached the threshold and can be paid, with its bond, from
+    /// its slot: move the payout from the slot balance to `owed`. Its rivals stay.
+    fn approve_winners(&mut self, params: &NetworkParams) {
+        for (slot, s) in self.slots.iter_mut().enumerate() {
+            let (balance, owed) = (&mut s.balance, &mut self.owed);
+            s.candidates.retain(|c| {
+                if c.votes < params.drivechain_threshold {
+                    return true;
+                }
                 let o = Owed {
-                    slot: i,
+                    slot,
                     bundle: c.bundle.clone(),
                     bond: c.bond.clone(),
                 };
-                (c.votes >= params.drivechain_threshold && o.total() <= s.balance).then_some(o)
-            })
-            .collect()
-    }
-
-    /// Close the previous period if `height` is in a newer one: move each approved payout from
-    /// its slot balance to `owed`, and clear every candidate.
-    fn rollover(&mut self, params: &NetworkParams, height: u64) {
-        let period = period_of(params, height);
-        if period == self.period {
-            return;
+                let Some(rest) = balance.checked_sub(o.total()) else {
+                    return true;
+                };
+                *balance = rest;
+                owed.push(o);
+                false
+            });
         }
-        for o in self.approved_payouts(params) {
-            // `approved_payouts` checked `total <= balance`.
-            self.slots[o.slot].balance -= o.total();
-            self.owed.push(o);
-        }
-        for s in self.slots.iter_mut() {
-            s.candidates.clear();
-        }
-        self.period = period;
     }
 
     fn apply_votes(&mut self, votes: &[Vote; SLOTS]) -> Result<(), String> {
@@ -793,15 +801,14 @@ impl DrivechainState {
         Ok(())
     }
 
-    /// Drop the candidates at 0 votes that are at least `KICK_AGE` blocks old at `height`.
-    fn kick_stale(&mut self, height: u64) {
+    /// Drop the candidates that are hopeless after the votes of the block at `height`.
+    fn kick_hopeless(&mut self, params: &NetworkParams, height: u64) {
         for s in self.slots.iter_mut() {
-            s.candidates
-                .retain(|c| c.votes > 0 || height < c.height.saturating_add(KICK_AGE));
+            s.candidates.retain(|c| !c.is_hopeless(params, height));
         }
     }
 
-    /// Resolve a template's votes against this (rolled-over) state.
+    /// Resolve a template's votes against this state (after its approvals).
     fn resolve_votes(&self, local: &[LocalVote; SLOTS]) -> [Vote; SLOTS] {
         std::array::from_fn(|i| {
             let cands = &self.slots[i].candidates;
@@ -817,16 +824,9 @@ impl DrivechainState {
     }
 }
 
-pub fn period_of(params: &NetworkParams, height: u64) -> u64 {
-    height / params.drivechain_period
-}
-
 /// State in effect at genesis (height 0), before any block applies.
-pub fn initial_state(params: &NetworkParams) -> DrivechainState {
-    let mut state = DrivechainState {
-        period: period_of(params, 0),
-        ..Default::default()
-    };
+pub fn initial_state() -> DrivechainState {
+    let mut state = DrivechainState::default();
     state.committed = state.hash();
     state
 }
@@ -850,9 +850,10 @@ pub fn apply_block(
     height: u64,
     txs: &[(usize, &Transaction, &[Utxo])],
 ) -> Result<DrivechainState, String> {
-    // Height-driven events come first: a new period approves its predecessor's winners.
+    // Approvals come first and depend only on the previous blocks, so what the treasury tx owes is
+    // the same for every vote combination.
     let mut state = prev.clone();
-    state.rollover(params, height);
+    state.approve_winners(params);
     let base = state.clone();
     let mut treasury_tx_seen = false;
 
@@ -874,7 +875,7 @@ pub fn apply_block(
             continue;
         }
         treasury_tx_seen = true;
-        state = apply_treasury_tx(&base, height, tx_index, tx, spent)?;
+        state = apply_treasury_tx(params, &base, height, tx_index, tx, spent)?;
     }
 
     // No movement: every slot abstained and anything owed stays owed.
@@ -884,8 +885,8 @@ pub fn apply_block(
             state.committed = state.hash();
         }
     }
-    // Every block ends by dropping stale candidates, whether or not a treasury tx voted.
-    state.kick_stale(height);
+    // Every block ends by dropping hopeless candidates, whether or not a treasury tx voted.
+    state.kick_hopeless(params, height);
     Ok(state)
 }
 
@@ -961,9 +962,10 @@ fn collect_treasury_inputs(
     Ok(ti)
 }
 
-/// The state after a treasury tx on `base` (already rolled over) at `height`: it receives
-/// `votes`, drops stale candidates, gets the new candidates and deposits, and has paid `owed`.
+/// The state after a treasury tx on `base` (after its approvals) at `height`: it receives
+/// `votes`, drops hopeless candidates, gets the new candidates and deposits, and has paid `owed`.
 fn next_state(
+    params: &NetworkParams,
     base: &DrivechainState,
     height: u64,
     votes: &[Vote; SLOTS],
@@ -972,7 +974,7 @@ fn next_state(
     let mut s = base.clone();
     s.owed.clear();
     s.apply_votes(votes)?;
-    s.kick_stale(height);
+    s.kick_hopeless(params, height);
     for (i, cands) in ti.candidates.iter().enumerate() {
         for (bundle, bond) in cands {
             let live = &mut s.slots[i].candidates;
@@ -1025,9 +1027,10 @@ fn all_vote_combinations(state: &DrivechainState) -> Vec<[Vote; SLOTS]> {
     combos
 }
 
-/// Validate the treasury tx of a block at `height` on `base` (the parent's state, already
-/// rolled over to `height`) and return the state after it.
+/// Validate the treasury tx of a block at `height` on `base` (the parent's state, after this
+/// block's approvals) and return the state after it.
 fn apply_treasury_tx(
+    params: &NetworkParams,
     base: &DrivechainState,
     height: u64,
     tx_index: usize,
@@ -1065,7 +1068,7 @@ fn apply_treasury_tx(
     }
 
     for votes in all_vote_combinations(base) {
-        let Ok(mut s) = next_state(base, height, &votes, &ti) else {
+        let Ok(mut s) = next_state(params, base, height, &votes, &ti) else {
             continue;
         };
         if s.treasury_address() == new_treasury.addr_hash {
@@ -1079,7 +1082,7 @@ fn apply_treasury_tx(
         }
     }
     // Surface the specific error (e.g. occupied slot) when no combination is even buildable.
-    next_state(base, height, &[Vote::Abstain; SLOTS], &ti)?;
+    next_state(params, base, height, &[Vote::Abstain; SLOTS], &ti)?;
     Err("drivechain: new treasury address matches no vote combination".into())
 }
 
@@ -1104,14 +1107,14 @@ pub fn build_treasury_tx(
 ) -> Option<Transaction> {
     let treasury_op = prev.treasury?;
     let mut base = prev.clone();
-    base.rollover(params, height);
+    base.approve_winners(params);
     let payouts = base.owed.clone();
     let effective_votes = base.resolve_votes(votes);
 
     // Room for new candidates is what is left after this block's votes and kicks.
     let mut voted = base.clone();
     voted.apply_votes(&effective_votes).ok()?;
-    voted.kick_stale(height);
+    voted.kick_hopeless(params, height);
 
     let mut ti = TreasuryInputs {
         treasury_amount: treasury_utxo.output.amount,
@@ -1149,7 +1152,7 @@ pub fn build_treasury_tx(
         return None;
     }
 
-    let next = next_state(&base, height, &effective_votes, &ti).ok()?;
+    let next = next_state(params, &base, height, &effective_votes, &ti).ok()?;
     let deposits: u64 = ti.deposits.iter().sum();
     let paid: u64 = payouts.iter().map(Owed::total).sum();
     let amount = ti
@@ -1191,6 +1194,7 @@ pub fn build_treasury_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::params::Network;
 
     #[test]
     fn tagged_keys_roundtrip_and_reject_noncanonical() {
@@ -1228,7 +1232,6 @@ mod tests {
     #[test]
     fn state_encoding_roundtrips() {
         let mut s = DrivechainState {
-            period: 4,
             treasury: Some(OutPoint {
                 height: 10,
                 tx_index: 2,
@@ -1268,9 +1271,9 @@ mod tests {
         assert_eq!(unbonded.hash(), s.hash());
 
         // Records from before `owed` end right after the slots; before bundles, each candidate
-        // was a single receiver.
+        // was a single receiver. They start with a voting period number.
         let mut old_enc = Encoder::new();
-        old_enc.write_u64_le(s.period);
+        old_enc.write_u64_le(4);
         old_enc.write_u8(1);
         s.treasury.unwrap().encode(&mut old_enc);
         for (i, slot) in s.slots.iter().enumerate() {
@@ -1287,7 +1290,7 @@ mod tests {
         }
         let old_bytes = old_enc.into_bytes();
         let mut dec = Decoder::new(&old_bytes);
-        let old = DrivechainState::decode_versioned(&mut dec, false, false, false).unwrap();
+        let old = DrivechainState::decode_versioned(&mut dec, false, false, false, true).unwrap();
         dec.ensure_eof().unwrap();
         assert!(old.owed.is_empty());
         assert_eq!(old.committed, old.hash());
@@ -1361,6 +1364,7 @@ mod tests {
 
     #[test]
     fn up_is_down_on_the_rival_and_stale_zeros_are_kicked() {
+        let params = NetworkParams::for_network(Network::Devnet);
         let mut s = DrivechainState::default();
         for (b, height) in [(1u8, 0u64), (2, 5)] {
             s.slots[3].candidates.push(Candidate {
@@ -1379,10 +1383,58 @@ mod tests {
         assert!(s.apply_votes(&votes).is_err());
 
         // The rival is at 0 but only 9 blocks old at height 14; at 15 it is dropped.
-        s.kick_stale(14);
+        // The other one has enough votes to still win.
+        s.slots[3].candidates[0].votes = 9;
+        s.kick_hopeless(&params, 14);
         assert_eq!(s.slots[3].candidates.len(), 2);
-        s.kick_stale(15);
+        s.kick_hopeless(&params, 15);
         assert_eq!(s.slots[3].candidates.len(), 1);
-        assert_eq!(s.slots[3].candidates[0].votes, 2);
+        assert_eq!(s.slots[3].candidates[0].votes, 9);
+    }
+
+    #[test]
+    fn each_candidate_has_its_own_window_and_is_kicked_once_it_cannot_win() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let (period, threshold) = (params.drivechain_period, params.drivechain_threshold);
+        let cand = |b: u8, votes: u32, height: u64| Candidate {
+            bundle: Bundle::new(vec![Output::new_v1([b; 32], 30)]).unwrap(),
+            votes,
+            height,
+            bond: None,
+        };
+        for swept in [0, 7, period - 1, period, 1_000] {
+            // Upvoted in every one of its last `threshold - votes` blocks it would just make it.
+            for votes in [1, 5, threshold - 1] {
+                let last_chance = swept + period - 1 - u64::from(threshold - votes);
+                let c = cand(1, votes, swept);
+                assert!(!c.is_hopeless(&params, last_chance), "{swept} {votes}");
+                assert!(c.is_hopeless(&params, last_chance + 1), "{swept} {votes}");
+            }
+            // With the votes but not the balance, it stays until its window is over.
+            let c = cand(1, threshold, swept);
+            assert!(!c.is_hopeless(&params, swept + period - 1));
+            assert!(c.is_hopeless(&params, swept + period));
+        }
+
+        // Approval needs the votes and the balance, and leaves the rivals alone.
+        let mut s = DrivechainState::default();
+        s.slots[1].balance = 29;
+        s.slots[1].candidates = vec![
+            cand(1, threshold - 1, 3),
+            cand(2, threshold, 5),
+            cand(3, 1, 9),
+        ];
+        s.approve_winners(&params);
+        assert!(s.owed.is_empty());
+        assert_eq!(s.slots[1].candidates.len(), 3);
+        s.slots[1].balance = 50;
+        s.approve_winners(&params);
+        assert_eq!(s.owed.len(), 1);
+        assert_eq!(s.owed[0].bundle, cand(2, 0, 0).bundle);
+        assert_eq!(s.slots[1].balance, 20);
+        assert_eq!(
+            s.slots[1].candidates,
+            [cand(1, threshold - 1, 3), cand(3, 1, 9)]
+        );
     }
 }

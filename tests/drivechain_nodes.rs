@@ -1,6 +1,6 @@
 //! Two devnet nodes connected over P2P, driven through their RPCs and the `scruple drivechain`
 //! CLI: sidechain deposits, peg-out proposals announced by one node and swept by the other, a
-//! period of votes where one candidate is withdrawn and the others fail, and a refund.
+//! round of votes where one candidate is withdrawn and the others fail, and a refund.
 
 use std::fs;
 use std::path::PathBuf;
@@ -350,7 +350,7 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
         assert_eq!(slot(&info, 1)["balance"], 30_000_000);
     }
 
-    // Proposals go in at the start of period 1 (heights 20..=39): two competing peg-outs from
+    // Proposals can go in at any height: two competing peg-outs from
     // slot 0 and one from slot 1, each funded with the bond at h21 and swept by B at h22.
     while a.height() < 20 {
         mine_next(&mut pow);
@@ -409,7 +409,8 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     *a_votes.borrow_mut() = serde_json::json!([up(0), { "slot": 1, "vote": "down" }]);
     *b_votes.borrow_mut() = serde_json::json!([up(0), up(1)]);
 
-    // The rival drops to 0 at h23 and is kicked once it is 10 blocks old, at h32.
+    // The rival drops to 0 at h23. The winner reaches the threshold at h31, and nothing is paid
+    // before that.
     while a.height() < 31 {
         mine_next(&mut pow);
     }
@@ -418,8 +419,12 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
         candidate_amounts(&info, 0),
         [(40_000_000, 1 + 9), (30_000_000, 0)]
     );
+    assert_eq!(slot(&info, 0)["candidates"][0]["deadline"], 22 + 20);
+    assert!(a.utxos(r0).is_empty());
+
+    // h32 approves and pays the winner, and kicks the rival, now 10 blocks old.
     mine_next(&mut pow); // h32 (B)
-    assert_eq!(candidate_amounts(&a.info(), 0), [(40_000_000, 1 + 10)]);
+    assert!(candidate_amounts(&a.info(), 0).is_empty());
 
     // Slot 1 flips between 0 (after A's downvotes) and 1 (after B's upvotes); at h33 it is at 0
     // and 11 blocks old, so it is kicked: no one withdraws from slot 1.
@@ -427,19 +432,10 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     mine_next(&mut pow); // h33 (A)
     assert!(candidate_amounts(&a.info(), 1).is_empty());
 
-    // Votes run to the end of the period; nothing is paid before the rollover.
-    while a.height() < 39 {
-        mine_next(&mut pow);
-    }
-    assert_eq!(candidate_amounts(&b.info(), 0), [(40_000_000, 1 + 17)]);
-    assert!(a.utxos(r0).is_empty());
-
-    // h40 starts period 2: the approved peg-out is paid to its receiver on both nodes, and its
-    // bond back to the proposer's refund key.
-    mine_next(&mut pow);
+    // The approved peg-out was paid to its receiver on both nodes, and its bond back to the
+    // proposer's refund key.
     for node in [&a, &b] {
         let info = node.info();
-        assert_eq!(info["period"], 2);
         assert_eq!(
             node.utxos(r0),
             [Output::new_v1(r0, 40_000_000)],
@@ -463,7 +459,9 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
 
     // Refund through the CLI: propose a two-receiver bundle with a refund key from a wallet, fund
     // the bond, and take it back before anyone announces it.
-    mine_next(&mut pow); // h41: plain block
+    while a.height() < 41 {
+        mine_next(&mut pow); // plain blocks
+    }
     let wallet_dir = temp_dir("wallet");
     let wallet_path = wallet_dir.join("wallet.json");
     Wallet::create_new().0.save(&wallet_path).unwrap();

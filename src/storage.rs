@@ -40,9 +40,9 @@ const META_PRUNED_BELOW_HEIGHT: &str = "pruned_below_height";
 const META_TXINDEX_TIP_HASH: &str = "txindex_tip_hash";
 const META_SEEN_ADDRS_TIP_HASH: &str = "seen_addrs_tip_hash";
 /// Active tip up to which every active undo record carries its drivechain states. Absent on
-/// databases written by nodes that predate the drivechain or candidate bonds (whose states lack
-/// them), so those rebuild their states.
-const META_DRIVECHAIN_TIP_HASH: &str = "drivechain_tip_hash_v2";
+/// databases written by nodes that predate the drivechain, candidate bonds or per-candidate voting
+/// windows (whose states lack them or followed other rules), so those rebuild their states.
+const META_DRIVECHAIN_TIP_HASH: &str = "drivechain_tip_hash_v3";
 
 /// Bitflags stored on each header entry in `HEADERS_TABLE`.
 pub const FLAG_HAS_BODY: u8 = 0x01;
@@ -1582,7 +1582,7 @@ fn encode_undo(undo: &BlockUndo) -> Vec<u8> {
         buf.extend_from_slice(&encode_utxo(utxo));
     }
     // Optional trailer: flags (bit 0 = before, bit 1 = after, bit 2 = states carry `owed`, bit 3
-    // = candidates are bundles, bit 4 = they carry bonds) then the present states.
+    // = candidates are bundles, bit 4 = they carry bonds, bit 5 = no period number) then the present states.
     if undo.drivechain_before.is_some() || undo.drivechain.is_some() {
         let mut enc = Encoder::new();
         enc.write_u8(
@@ -1590,7 +1590,8 @@ fn encode_undo(undo: &BlockUndo) -> Vec<u8> {
                 | (u8::from(undo.drivechain.is_some()) << 1)
                 | DC_UNDO_WITH_OWED
                 | DC_UNDO_WITH_BUNDLES
-                | DC_UNDO_WITH_BONDS,
+                | DC_UNDO_WITH_BONDS
+                | DC_UNDO_WITHOUT_PERIOD,
         );
         for dc in [&undo.drivechain_before, &undo.drivechain]
             .into_iter()
@@ -1609,6 +1610,8 @@ const DC_UNDO_WITH_OWED: u8 = 4;
 const DC_UNDO_WITH_BUNDLES: u8 = 8;
 /// Undo trailer flag: drivechain candidates and owed payouts carry their bond refunds.
 const DC_UNDO_WITH_BONDS: u8 = 16;
+/// Undo trailer flag: the drivechain states don't start with a global voting period number.
+const DC_UNDO_WITHOUT_PERIOD: u8 = 32;
 
 fn decode_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
     if bytes.len() < 8 {
@@ -1668,12 +1671,15 @@ fn decode_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
             let with_bundles = flags & DC_UNDO_WITH_BUNDLES != 0;
             // ...and before bonds, bit 4.
             let with_bonds = flags & DC_UNDO_WITH_BONDS != 0;
+            // ...and before each candidate had its own voting window, bit 5.
+            let with_period = flags & DC_UNDO_WITHOUT_PERIOD == 0;
             let before = if flags & 1 != 0 {
                 Some(DrivechainState::decode_versioned(
                     dec,
                     with_owed,
                     with_bundles,
                     with_bonds,
+                    with_period,
                 )?)
             } else {
                 None
@@ -1684,6 +1690,7 @@ fn decode_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
                     with_owed,
                     with_bundles,
                     with_bonds,
+                    with_period,
                 )?)
             } else {
                 None

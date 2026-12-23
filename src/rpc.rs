@@ -1834,7 +1834,6 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
     };
     match method {
         "drivechain_info" => {
-            let next_height = c.height() + 1;
             let state = c.drivechain_state();
             let slots: Vec<serde_json::Value> = state
                 .as_ref()
@@ -1851,6 +1850,7 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                                     v["index"] = j.into();
                                     v["votes"] = cand.votes.into();
                                     v["height"] = cand.height.into();
+                                    v["deadline"] = cand.deadline(&c.params).into();
                                     v["bond"] = bond_json(net, &cand.bond);
                                     v
                                 }).collect::<Vec<_>>(),
@@ -1870,14 +1870,12 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                 .or_else(|| {
                     state
                         .is_none()
-                        .then(|| addr(&drivechain::initial_state(&c.params).treasury_address()))
+                        .then(|| addr(&drivechain::initial_state().treasury_address()))
                 });
             ok_resp(serde_json::json!({
                 "period_blocks": c.params.drivechain_period,
                 "threshold": c.params.drivechain_threshold,
                 "active": true,
-                "period": state.as_ref().map(|st| st.period),
-                "next_block_period": drivechain::period_of(&c.params, next_height),
                 "treasury_outpoint": treasury,
                 "treasury_amount": treasury_amount,
                 "treasury_address": state

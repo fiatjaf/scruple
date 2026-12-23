@@ -664,7 +664,7 @@ impl ChainState {
             )));
         }
 
-        let initial = drivechain::initial_state(&self.params);
+        let initial = drivechain::initial_state();
         let mut prev: Option<DrivechainState> = None;
         let mut batch = Vec::with_capacity(BATCH);
         let mut invalid: Option<(u64, Hash32, String)> = None;
@@ -4546,7 +4546,7 @@ impl ChainState {
         // drivechain state before it (genesis, or an old chain with no undo states) starts from
         // the initial state; state is only persisted once the treasury exists.
         {
-            let initial = drivechain::initial_state(params);
+            let initial = drivechain::initial_state();
             let prev = prev_dc.unwrap_or(&initial);
             let dc_txs: Vec<(usize, &Transaction, &[Utxo])> = sig_jobs
                 .iter()
@@ -6329,7 +6329,7 @@ mod tests {
             for _ in 0..3 {
                 chain.mine_one_block(addr, &mut pow).unwrap();
             }
-            let bootstrap = drivechain::initial_state(&params).treasury_address();
+            let bootstrap = drivechain::initial_state().treasury_address();
             let op = OutPoint {
                 height: 1,
                 tx_index: 0,

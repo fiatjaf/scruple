@@ -199,9 +199,9 @@ pub struct NetworkParams {
     pub default_rpc_port: u16,
     /// Built-in DNS seed endpoints (`host:port`) resolved on startup when DNS seeding is enabled.
     pub default_dns_seeds: &'static [&'static str],
-    /// Drivechain voting period in blocks; candidates reset and approved peg-outs pay at its end.
+    /// Drivechain voting window in blocks, counted for each peg-out candidate from its sweep.
     pub drivechain_period: u64,
-    /// Net upvotes a peg-out candidate needs within one period to be paid.
+    /// Net upvotes a peg-out candidate needs within its voting window to be paid.
     pub drivechain_threshold: u32,
 }
 

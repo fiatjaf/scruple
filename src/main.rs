@@ -1052,9 +1052,7 @@ fn print_drivechain_info(v: &serde_json::Value) {
     };
     println!("active:            {}", s("active"));
     println!(
-        "period:            {} (next block in period {}, {} blocks each, threshold {})",
-        s("period"),
-        s("next_block_period"),
+        "voting:            {} blocks per candidate, threshold {}",
         s("period_blocks"),
         s("threshold")
     );
@@ -1083,8 +1081,8 @@ fn print_drivechain_info(v: &serde_json::Value) {
         for cand in slot["candidates"].as_array().into_iter().flatten() {
             print_drivechain_bundle(
                 &format!(
-                    "  candidate {} ({} votes, since height {})",
-                    cand["index"], cand["votes"], cand["height"]
+                    "  candidate {} ({} votes, since height {}, deadline at height {})",
+                    cand["index"], cand["votes"], cand["height"], cand["deadline"]
                 ),
                 cand,
             );
