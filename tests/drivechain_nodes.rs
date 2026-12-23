@@ -351,7 +351,8 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     }
 
     // Proposals can go in at any height: two competing peg-outs from
-    // slot 0 and one from slot 1, each funded with the bond at h21 and swept by B at h22.
+    // slot 0 and one from slot 1, each funded with the bond at h21. The rival in slot 0 is
+    // announced separately, as no miner can sweep both in one block.
     while a.height() < 20 {
         mine_next(&mut pow);
     }
@@ -377,62 +378,65 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
     }
     pay(&a, &b, &payer, 3, bonds);
     mine_next(&mut pow); // h21 (A)
-    let ann = announce(&a, &proposals.iter().collect::<Vec<_>>());
-    wait_for_mempool(
-        &b,
-        hex::decode(ann["txid"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    );
+    for reqs in [vec![&proposals[0], &proposals[2]], vec![&proposals[1]]] {
+        let ann = announce(&a, &reqs);
+        wait_for_mempool(
+            &b,
+            hex::decode(ann["txid"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+    }
+    let up = |slot: usize, proposal: usize| serde_json::json!({ "slot": slot, "vote": "up", "bundle": proposals[proposal]["bundle"]["bundle"] });
+    // B sweeps the proposals it votes for at h22, and A the rival at h23. Slot 1 is contested: A
+    // votes it down, B votes it up.
+    *a_votes.borrow_mut() = serde_json::json!([up(0, 1), { "slot": 1, "vote": "down" }]);
+    *b_votes.borrow_mut() = serde_json::json!([up(0, 0), up(1, 2)]);
     mine_next(&mut pow); // h22 (B)
+    let info = b.info();
+    assert_eq!(candidate_amounts(&info, 0), [(40_000_000, 1)]);
+    assert_eq!(candidate_amounts(&info, 1), [(20_000_000, 1)]);
+    mine_next(&mut pow); // h23 (A)
     let info = b.info();
     assert_eq!(
         candidate_amounts(&info, 0),
-        [(40_000_000, 1), (30_000_000, 1)]
+        [(40_000_000, 0), (30_000_000, 1)],
+        "including the rival is a vote against the other"
     );
-    assert_eq!(candidate_amounts(&info, 1), [(20_000_000, 1)]);
+    assert_eq!(candidate_amounts(&info, 1), [(20_000_000, 0)]);
     assert_eq!(slot(&info, 0)["balance"], 60_000_000 + 200_000);
     assert_eq!(a.info()["state_hash"], info["state_hash"]);
 
-    // Both miners back the 0.4 XSL peg-out in slot 0, which pushes its rival down. Slot 1 is
-    // contested: A votes it down, B votes it up.
-    let up = |i: usize| {
-        let c = slot(&info, i)["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .max_by_key(|c| c["amount"].as_u64())
-            .unwrap();
-        serde_json::json!({ "slot": i, "vote": "up", "bundle": c["bundle"] })
-    };
-    *a_votes.borrow_mut() = serde_json::json!([up(0), { "slot": 1, "vote": "down" }]);
-    *b_votes.borrow_mut() = serde_json::json!([up(0), up(1)]);
+    // From now on both miners back the 0.4 XSL peg-out in slot 0, which pushes its rival down.
+    *a_votes.borrow_mut() = serde_json::json!([up(0, 0), { "slot": 1, "vote": "down" }]);
 
-    // The rival drops to 0 at h23. The winner reaches the threshold at h31, and nothing is paid
-    // before that.
-    while a.height() < 31 {
+    // The rival drops to 0 at h24, so it is kicked at h33, when it is 10 blocks old.
+    // The winner reaches the threshold in that block, and nothing is paid before that.
+    while a.height() < 32 {
         mine_next(&mut pow);
     }
     let info = a.info();
     assert_eq!(
         candidate_amounts(&info, 0),
-        [(40_000_000, 1 + 9), (30_000_000, 0)]
+        [(40_000_000, 9), (30_000_000, 0)]
     );
     assert_eq!(slot(&info, 0)["candidates"][0]["deadline"], 22 + 20);
     assert!(a.utxos(r0).is_empty());
 
-    // h32 approves and pays the winner, and kicks the rival, now 10 blocks old.
-    mine_next(&mut pow); // h32 (B)
-    assert!(candidate_amounts(&a.info(), 0).is_empty());
+    let slot1 = candidate_amounts(&info, 1);
+    mine_next(&mut pow); // h33 (A)
+    assert_eq!(candidate_amounts(&a.info(), 0), [(40_000_000, 10)]);
+    assert!(a.utxos(r0).is_empty());
 
     // Slot 1 flips between 0 (after A's downvotes) and 1 (after B's upvotes); at h33 it is at 0
     // and 11 blocks old, so it is kicked: no one withdraws from slot 1.
-    assert_eq!(candidate_amounts(&a.info(), 1), [(20_000_000, 1)]);
-    mine_next(&mut pow); // h33 (A)
+    assert_eq!(slot1, [(20_000_000, 1)]);
     assert!(candidate_amounts(&a.info(), 1).is_empty());
 
-    // The approved peg-out was paid to its receiver on both nodes, and its bond back to the
+    mine_next(&mut pow); // h34 (B)
+
+    // h34 approves the winner: it is paid to its receiver on both nodes, and its bond back to the
     // proposer's refund key.
     for node in [&a, &b] {
         let info = node.info();

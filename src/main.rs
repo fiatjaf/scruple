@@ -251,7 +251,7 @@ enum Commands {
         /// Connect to an external `scruple-pool-v1` mining pool WebSocket URL (`ws://` or `wss://`) instead of local node RPC
         #[arg(long)]
         pool: Option<String>,
-        /// Drivechain vote cast in every mined block, repeatable: `SLOT:down`, `SLOT:abstain` or `SLOT:up:BUNDLE_ID` (slots not listed abstain; ignored with --pool)
+        /// Drivechain vote cast in every mined block, repeatable: `SLOT:down`, `SLOT:abstain` or `SLOT:up:BUNDLE_ID` (slots not listed abstain; upvoting an announced bundle includes it as a candidate; ignored with --pool)
         #[arg(long = "vote", value_parser = parse_vote_spec)]
         votes: Vec<serde_json::Value>,
         /// Worker name reported to the mining pool when `--pool` is enabled

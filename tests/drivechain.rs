@@ -318,8 +318,13 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     }
     assert!(chain.add_to_mempool(thief).is_err());
 
+    let TaggedKey::Withdraw { receiver, .. } = &cand else {
+        unreachable!()
+    };
     chain.drivechain_register(cand.output(None));
+    set_vote(0, up(receiver));
     mine(&mut chain, &m, &mut pow); // h6: swept, votes = 1
+    set_vote(0, LocalVote::Abstain);
     let st = chain.drivechain_state().unwrap();
     assert_eq!(st.slots[0].candidates[0].votes, 1);
 
@@ -347,9 +352,6 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
         other => panic!("expected treasury theft rejection, got {other:?}"),
     }
 
-    let TaggedKey::Withdraw { receiver, .. } = &cand else {
-        unreachable!()
-    };
     set_vote(0, up(receiver));
     let corrupt_template = |chain: &mut ChainState,
                             pow: &mut RandomXEngine,
@@ -385,15 +387,16 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     let st = chain.drivechain_state().unwrap();
     assert_eq!(st.slots[0].candidates[0].votes, 0);
 
-    // Two more proposals for the slot are swept next to it.
+    // Two more proposals for the slot are swept next to it, each in a block that upvotes it.
     let rival_receiver = Output::new_v1([0xcd; 32], 2_000);
     let rival = TaggedKey::Withdraw {
         slot: 0,
         receiver: rival_receiver.clone(),
     };
+    let filler_receiver = Output::new_v1([0xce; 32], 2_500);
     let filler = TaggedKey::Withdraw {
         slot: 0,
-        receiver: Output::new_v1([0xce; 32], 2_500),
+        receiver: filler_receiver.clone(),
     };
     chain.drivechain_register(rival.output(None));
     chain.drivechain_register(filler.output(None));
@@ -409,24 +412,25 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
     );
     chain.add_to_mempool(tx).unwrap();
     mine(&mut chain, &m, &mut pow); // h9: funded
-    set_vote(0, LocalVote::Abstain);
-    mine(&mut chain, &m, &mut pow); // h10: swept
+    set_vote(0, up(&rival_receiver));
+    mine(&mut chain, &m, &mut pow); // h10: only the rival is swept
     let st = chain.drivechain_state().unwrap();
     let votes: Vec<(u32, u64)> = st.slots[0]
         .candidates
         .iter()
         .map(|c| (c.votes, c.height))
         .collect();
-    assert_eq!(votes, [(0, 6), (1, 10), (1, 10)]);
+    assert_eq!(votes, [(0, 6), (1, 10)]);
 
     // A fourth one waits while the slot is full, and is not swept with less than the bond.
+    let last_receiver = Output::new_v1([0xef; 32], 3_000);
     let third = TaggedKey::Withdraw {
         slot: 0,
-        receiver: Output::new_v1([0xef; 32], 3_000),
+        receiver: last_receiver.clone(),
     };
     let cheap = TaggedKey::Withdraw {
         slot: 1,
-        receiver: Output::new_v1([0xef; 32], 3_000),
+        receiver: last_receiver.clone(),
     };
     chain.drivechain_register(third.output(None));
     chain.drivechain_register(cheap.output(None));
@@ -441,7 +445,19 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
         5_000,
     );
     chain.add_to_mempool(tx).unwrap();
-    mine(&mut chain, &m, &mut pow); // h11: funded
+    set_vote(0, up(&filler_receiver));
+    mine(&mut chain, &m, &mut pow); // h11: funded, and the filler swept
+    set_vote(0, up(&last_receiver));
+    set_vote(1, up(&last_receiver));
+    mine(&mut chain, &m, &mut pow); // h12: upvoted, but no room or not enough bond
+    let st = chain.drivechain_state().unwrap();
+    let votes: Vec<(u32, u64)> = st.slots[0]
+        .candidates
+        .iter()
+        .map(|c| (c.votes, c.height))
+        .collect();
+    // Including the filler downvoted the rival; failing to include the last one did nothing.
+    assert_eq!(votes, [(0, 6), (0, 10), (1, 11)]);
     set_vote(0, up(&rival_receiver));
     while chain.height() < 15 {
         mine(&mut chain, &m, &mut pow);
@@ -452,6 +468,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
 
     // h16: the first candidate is at 0 and 10 blocks old, so it is kicked and the fourth takes
     // its place in the same block. Upvoting the rival kept the others at 0.
+    set_vote(0, up(&last_receiver));
     mine(&mut chain, &m, &mut pow);
     let st = chain.drivechain_state().unwrap();
     let mut live: Vec<(u64, u32)> = st.slots[0]
@@ -460,7 +477,7 @@ fn drivechain_invalid_treasury_movements_and_zero_vote_candidates() {
         .map(|c| (c.bundle.total(), c.votes))
         .collect();
     live.sort();
-    assert_eq!(live, [(2_000, 1 + 5), (2_500, 0), (3_000, 1)]);
+    assert_eq!(live, [(2_000, 3 - 1), (2_500, 0), (3_000, 1)]);
     assert!(st.slots[1].candidates.is_empty());
     assert_eq!(chain.utxos_for_addresses(&[cheap.address()]).len(), 1);
     // Every swept bond went to slot 0.
@@ -631,16 +648,41 @@ fn drivechain_announcements_let_any_miner_sweep() {
     assert!(!block.transactions.contains(&ann));
     mine(&mut chain, &m, &mut pow); // h7
     let st = chain.drivechain_state().unwrap();
-    assert_eq!(st.slots[1].candidates[0].bundle, single(&receiver));
-    assert_eq!(st.slots[1].balance, 200_000);
     assert_eq!(st.slots[3].balance, 1_000_000);
-    assert!(chain
-        .utxos_for_addresses(&[cand.address(), depo.address()])
-        .is_empty());
+    assert!(chain.utxos_for_addresses(&[depo.address()]).is_empty());
     assert!(
         !chain.mempool_contains(&ann.txid()),
         "conflicting announcement evicted"
     );
+    // The deposit was swept without a vote, but not the proposal.
+    assert!(st.slots[1].candidates.is_empty());
+
+    // Announced on its own, the proposal waits until a miner upvotes that very bundle.
+    let inputs: Vec<_> = chain
+        .utxos_for_addresses(&[cand.address()])
+        .into_iter()
+        .map(|(op, u)| (op, u, cand.output(None)))
+        .collect();
+    assert_eq!(inputs.len(), 1);
+    let ann = scruple::drivechain::build_announcement(&inputs).unwrap();
+    chain.add_to_mempool(ann.clone()).unwrap();
+    let other = Output::new_v1([0xab; 32], 1_001);
+    for vote in [LocalVote::Abstain, LocalVote::Down, up(&other)] {
+        set_vote(1, vote);
+        mine(&mut chain, &m, &mut pow); // h8..=h10
+        assert!(chain.drivechain_state().unwrap().slots[1]
+            .candidates
+            .is_empty());
+        assert!(chain.mempool_contains(&ann.txid()));
+    }
+    set_vote(1, up(&receiver));
+    mine(&mut chain, &m, &mut pow); // h11
+    let st = chain.drivechain_state().unwrap();
+    assert_eq!(st.slots[1].candidates[0].bundle, single(&receiver));
+    assert_eq!(st.slots[1].candidates[0].votes, 1);
+    assert_eq!(st.slots[1].balance, 200_000);
+    assert!(chain.utxos_for_addresses(&[cand.address()]).is_empty());
+    assert!(!chain.mempool_contains(&ann.txid()));
 }
 
 #[test]
@@ -719,6 +761,8 @@ fn drivechain_refund_path_lets_the_creator_take_back_unswept_outputs() {
     // The other proposal is announced and swept as usual, with its refund key.
     let ann = build_announcement(&[utxo_of(&chain, &kept)]).unwrap();
     chain.add_to_mempool(ann).unwrap();
+    set_vote(0, up(&Output::new_v1([0xa1; 32], 1_000)));
+    set_vote(1, up(&Output::new_v1([0xa2; 32], 1_000)));
     mine(&mut chain, &m, &mut pow); // h6
 
     let st = chain.drivechain_state().unwrap();
@@ -958,6 +1002,7 @@ fn stale_candidates_are_kicked_without_a_treasury_tx() {
     );
     chain.add_to_mempool(tx).unwrap();
     mine(&mut chain, &m, &mut pow); // h5: funded
+    set_vote(0, up(&receiver));
     mine(&mut chain, &m, &mut pow); // h6: swept with 1 vote
     set_vote(0, LocalVote::Down);
     mine(&mut chain, &m, &mut pow); // h7: down to 0
@@ -1048,6 +1093,7 @@ fn bundled_peg_outs_are_announced_voted_and_paid_together() {
         vec![out.clone()]
     );
     chain.add_to_mempool(ann).unwrap();
+    set_vote(2, LocalVote::Up(bundle.id()));
     mine(&mut chain, &m, &mut pow); // h7
     let st = chain.drivechain_state().unwrap();
     assert_eq!(st.slots[2].candidates.len(), 1);
@@ -1058,7 +1104,6 @@ fn bundled_peg_outs_are_announced_voted_and_paid_together() {
 
     // Upvoting the bundle id (which doesn't cover the bond) approves the whole bundle once
     // at the threshold, and the treasury tx of the next block pays every receiver and the bond back.
-    set_vote(2, LocalVote::Up(bundle.id()));
     while chain.height() < 16 {
         mine(&mut chain, &m, &mut pow);
     }
@@ -1113,10 +1158,14 @@ fn late_proposals_get_a_full_window_and_hopeless_ones_are_kicked() {
         chain.add_to_mempool(tx).unwrap();
     };
 
-    // Swept at h6 and never voted on: it keeps its first vote, so it isn't stale, but after h17
+    // Swept at h6 and never voted on again: it keeps its first vote, so it isn't stale, but after h17
     // its window has 8 blocks left (h18..=h25), not enough for the 9 votes it lacks.
     let ignored = Output::new_v1([0xab; 32], 15_000);
     propose(&mut chain, &ignored, 2);
+    mine(&mut chain, &m, &mut pow); // h5: funded
+    set_vote(0, up(&ignored));
+    mine(&mut chain, &m, &mut pow); // h6: swept
+    set_vote(0, LocalVote::Abstain);
     while chain.height() < 16 {
         mine(&mut chain, &m, &mut pow);
     }
@@ -1140,8 +1189,8 @@ fn late_proposals_get_a_full_window_and_hopeless_ones_are_kicked() {
     let late = Output::new_v1([0xcd; 32], 20_000);
     propose(&mut chain, &late, 3);
     mine(&mut chain, &m, &mut pow); // h18: funded
-    mine(&mut chain, &m, &mut pow); // h19: swept
     set_vote(0, up(&late));
+    mine(&mut chain, &m, &mut pow); // h19: swept
     while chain.height() < 28 {
         mine(&mut chain, &m, &mut pow);
     }

@@ -465,7 +465,8 @@ pub struct ChainState {
     clock_skew_warnings: u64,
     reorg_requeued_txs: Vec<Transaction>,
     newly_confirmed_txids: Vec<Hash32>,
-    /// Drivechain deposit/candidate outputs this node's miner will sweep into the treasury tx.
+    /// Drivechain deposit/candidate outputs this node's miner can sweep into the treasury tx
+    /// (candidates only when upvoted).
     drivechain_requests: Vec<TaggedOutput>,
 
     #[cfg(test)]
@@ -475,7 +476,8 @@ pub struct ChainState {
 /// What a miner asks of a block template besides its reward address.
 #[derive(Debug, Clone, Default)]
 pub struct TemplateOptions {
-    /// Votes on each drivechain slot's live peg-out candidates, cast in the treasury tx.
+    /// Votes on each drivechain slot's peg-out candidates, cast in the treasury tx. An upvote on
+    /// an announced bundle that is not live yet sweeps it into the slot, if there is room.
     pub votes: [LocalVote; SLOTS],
     /// Merge-mining commitment carried by the coinbase.
     pub merge_mine: Option<MergeMineCommitment>,

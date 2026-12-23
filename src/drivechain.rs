@@ -17,7 +17,8 @@
 //!   the tagged keys from its auth and can sweep those outputs into its own treasury tx.
 //! - Each slot holds up to `MAX_CANDIDATES` peg-out candidates (bundles, identified by their
 //!   hash). A block votes per slot
-//!   (abstain, down on all, or up on one, which is down on the others). Votes are not written
+//!   (abstain, down on all, or up on one, which is down on the others). Including a new candidate
+//!   is the slot's vote: up on it, down on the others. Votes are not written
 //!   anywhere: nodes try every combination (at most `5^6`) until the new treasury address matches.
 //! - Each candidate has its own voting window, starting at the block that sweeps it. It is
 //!   approved as soon as it reaches the threshold, and kicked once it can't reach it in the
@@ -87,8 +88,9 @@ pub enum Vote {
 }
 
 /// A miner's vote on a slot, as asked for in a block template. `Up` names the candidate by its
-/// bundle id, since indices shift as candidates come and go; it counts as abstaining while that
-/// candidate is not live.
+/// bundle id, since indices shift as candidates come and go; while that
+/// candidate is not live, the miner sweeps the bundle's proposal, which downvotes the others, or
+/// abstains if it can't.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum LocalVote {
     #[default]
@@ -963,7 +965,8 @@ fn collect_treasury_inputs(
 }
 
 /// The state after a treasury tx on `base` (after its approvals) at `height`: it receives
-/// `votes`, drops hopeless candidates, gets the new candidates and deposits, and has paid `owed`.
+/// `votes` (ignored in slots getting a new candidate, whose inclusion is their vote), drops
+/// hopeless candidates, gets the new candidates and deposits, and has paid `owed`.
 fn next_state(
     params: &NetworkParams,
     base: &DrivechainState,
@@ -973,18 +976,29 @@ fn next_state(
 ) -> Result<DrivechainState, String> {
     let mut s = base.clone();
     s.owed.clear();
-    s.apply_votes(votes)?;
+    // Including a bundle is the slot's vote: an upvote on it, so a downvote on the live ones.
+    let mut votes = *votes;
+    for (i, cands) in ti.candidates.iter().enumerate() {
+        if cands.is_empty() {
+            continue;
+        }
+        if cands.len() > 1 {
+            return Err(format!("drivechain: several new candidates in slot {i}"));
+        }
+        // Checked before the votes, which could kick the live one and restart its window.
+        if s.slots[i].candidates.iter().any(|c| c.bundle == cands[0].0) {
+            return Err(format!("drivechain: candidate already live in slot {i}"));
+        }
+        votes[i] = Vote::Down;
+    }
+    s.apply_votes(&votes)?;
     s.kick_hopeless(params, height);
     for (i, cands) in ti.candidates.iter().enumerate() {
         for (bundle, bond) in cands {
             let live = &mut s.slots[i].candidates;
-            if live.iter().any(|c| c.bundle == *bundle) {
-                return Err(format!("drivechain: candidate already live in slot {i}"));
-            }
             if live.len() >= MAX_CANDIDATES {
                 return Err(format!("drivechain: slot {i} has no room for a candidate"));
             }
-            // Including the proposal counts as its first upvote.
             live.push(Candidate {
                 bundle: bundle.clone(),
                 votes: 1,
@@ -1002,11 +1016,13 @@ fn next_state(
     Ok(s)
 }
 
-fn all_vote_combinations(state: &DrivechainState) -> Vec<[Vote; SLOTS]> {
+/// Every vote a block including the candidates of `ti` may have cast. There is nothing to choose
+/// in slots with no live candidates or getting a new one.
+fn all_vote_combinations(state: &DrivechainState, ti: &TreasuryInputs) -> Vec<[Vote; SLOTS]> {
     let mut combos = vec![[Vote::Abstain; SLOTS]];
     for i in 0..SLOTS {
         let n = state.slots[i].candidates.len();
-        if n == 0 {
+        if n == 0 || !ti.candidates[i].is_empty() {
             continue;
         }
         let options: Vec<Vote> = [Vote::Abstain, Vote::Down]
@@ -1067,7 +1083,7 @@ fn apply_treasury_tx(
         ));
     }
 
-    for votes in all_vote_combinations(base) {
+    for votes in all_vote_combinations(base, &ti) {
         let Ok(mut s) = next_state(params, base, height, &votes, &ti) else {
             continue;
         };
@@ -1095,7 +1111,8 @@ pub struct PendingInput {
 }
 
 /// Build (and sign with `K`) the treasury tx for a block at `height` on top of `prev`, sweeping
-/// `pending` and casting `votes`. Returns `None` when there is nothing to do or no
+/// `pending` and casting `votes`. Being swept counts as a candidate's first upvote, so a proposal
+/// is only swept if its slot's vote is an upvote on that very bundle. Returns `None` when there is nothing to do or no
 /// treasury yet.
 pub fn build_treasury_tx(
     params: &NetworkParams,
@@ -1111,10 +1128,10 @@ pub fn build_treasury_tx(
     let payouts = base.owed.clone();
     let effective_votes = base.resolve_votes(votes);
 
-    // Room for new candidates is what is left after this block's votes and kicks.
-    let mut voted = base.clone();
-    voted.apply_votes(&effective_votes).ok()?;
-    voted.kick_hopeless(params, height);
+    // Room for a new candidate is what is left after its inclusion downvotes the live ones.
+    let mut downvoted = base.clone();
+    downvoted.apply_votes(&[Vote::Down; SLOTS]).ok()?;
+    downvoted.kick_hopeless(params, height);
 
     let mut ti = TreasuryInputs {
         treasury_amount: treasury_utxo.output.amount,
@@ -1130,14 +1147,14 @@ pub fn build_treasury_tx(
             continue;
         };
         if let Some(bundle) = p.output.bundle() {
-            if p.utxo.output.amount < PROPOSAL_BOND {
+            if votes[i] != LocalVote::Up(bundle.id()) || p.utxo.output.amount < PROPOSAL_BOND {
                 continue;
             }
-            let live = &voted.slots[i].candidates;
+            // The slot's vote names one bundle, so `new` never holds another.
             let new = &mut ti.candidates[i];
-            if !new.iter().any(|(b, _)| *b == bundle) {
-                if live.iter().any(|c| c.bundle == bundle)
-                    || live.len() + new.len() >= MAX_CANDIDATES
+            if new.is_empty() {
+                if base.slots[i].candidates.iter().any(|c| c.bundle == bundle)
+                    || downvoted.slots[i].candidates.len() >= MAX_CANDIDATES
                 {
                     continue;
                 }
@@ -1349,7 +1366,8 @@ mod tests {
     #[test]
     fn vote_combinations_cover_only_live_slots() {
         let mut s = DrivechainState::default();
-        assert_eq!(all_vote_combinations(&s).len(), 1);
+        let mut ti = TreasuryInputs::default();
+        assert_eq!(all_vote_combinations(&s, &ti).len(), 1);
         let cand = |b: u8| Candidate {
             bundle: Bundle::new(vec![Output::new_v1([b; 32], 1)]).unwrap(),
             votes: 1,
@@ -1359,7 +1377,10 @@ mod tests {
         s.slots[0].candidates.push(cand(0));
         s.slots[4].candidates = vec![cand(1), cand(2)];
         // abstain/down/up per live candidate: 3 x 4.
-        assert_eq!(all_vote_combinations(&s).len(), 12);
+        assert_eq!(all_vote_combinations(&s, &ti).len(), 12);
+        // Including a candidate is the slot's only possible vote.
+        ti.candidates[4].push((cand(3).bundle, None));
+        assert_eq!(all_vote_combinations(&s, &ti).len(), 3);
     }
 
     #[test]
@@ -1390,6 +1411,85 @@ mod tests {
         s.kick_hopeless(&params, 15);
         assert_eq!(s.slots[3].candidates.len(), 1);
         assert_eq!(s.slots[3].candidates[0].votes, 9);
+    }
+
+    #[test]
+    fn a_live_bundle_cannot_be_included_again_until_it_leaves_the_slot() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let bundle = Bundle::new(vec![Output::new_v1([1; 32], 30)]).unwrap();
+        // Another output proposing the same bundle, with its own bond.
+        let include = |slot: usize| {
+            let mut ti = TreasuryInputs::default();
+            let bond = bond_refund(Some([0x55; PK_LEN]), PROPOSAL_BOND);
+            ti.candidates[slot].push((bundle.clone(), bond));
+            ti
+        };
+        let mut s = DrivechainState::default();
+        s.slots[1].balance = 1_000;
+        s.slots[1].candidates.push(Candidate {
+            bundle: bundle.clone(),
+            votes: params.drivechain_threshold - 1,
+            height: 5,
+            bond: None,
+        });
+        // Invalid whatever the block votes, even if that upvote reaches the threshold.
+        for votes in all_vote_combinations(&s, &TreasuryInputs::default()) {
+            let err = next_state(&params, &s, 6, &votes, &include(1)).unwrap_err();
+            assert!(err.contains("already live"), "{err}");
+        }
+        let abstain = [Vote::Abstain; SLOTS];
+        assert!(next_state(&params, &s, 6, &abstain, &include(2)).is_ok());
+
+        // Nor when the inclusion's downvote would kick the live one, restarting its window.
+        let mut weak = s.clone();
+        weak.slots[1].candidates[0].votes = 1;
+        let err = next_state(&params, &weak, 15, &abstain, &include(1)).unwrap_err();
+        assert!(err.contains("already live"), "{err}");
+
+        // Once approved it is no longer live, so it can be proposed again.
+        s.slots[1].candidates[0].votes += 1;
+        s.approve_winners(&params);
+        assert_eq!(s.owed.len(), 1);
+        let s = next_state(&params, &s, 7, &abstain, &include(1)).unwrap();
+        assert_eq!(s.slots[1].candidates.len(), 1);
+        assert_eq!(s.slots[1].candidates[0].votes, 1);
+    }
+
+    #[test]
+    fn including_a_candidate_is_the_vote_of_its_slot() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let bundle = |b: u8| Bundle::new(vec![Output::new_v1([b; 32], 30)]).unwrap();
+        let cand = |b: u8, votes: u32, height: u64| Candidate {
+            bundle: bundle(b),
+            votes,
+            height,
+            bond: None,
+        };
+        let mut s = DrivechainState::default();
+        s.slots[1].candidates = vec![cand(1, 7, 10), cand(2, 1, 9), cand(3, 6, 9)];
+        s.slots[2].candidates = vec![cand(1, 7, 5)];
+        let mut ti = TreasuryInputs::default();
+        ti.candidates[1].push((bundle(4), None));
+        let mut votes = [Vote::Abstain; SLOTS];
+
+        // The slot is full at height 18. At 19 the inclusion's downvote kicks the second candidate,
+        // stale at 0 votes, which makes room.
+        assert!(next_state(&params, &s, 18, &votes, &ti)
+            .unwrap_err()
+            .contains("no room"));
+        let expected = [cand(1, 6, 10), cand(3, 5, 9), cand(4, 1, 19)];
+        // No other vote can be cast in that slot, but the other slots still vote.
+        for v in [Vote::Abstain, Vote::Down, Vote::Up(0)] {
+            votes[1] = v;
+            let next = next_state(&params, &s, 19, &votes, &ti).unwrap();
+            assert_eq!(next.slots[1].candidates, expected);
+        }
+
+        // Two different bundles in one slot would be two votes.
+        ti.candidates[1].push((bundle(5), None));
+        assert!(next_state(&params, &s, 19, &votes, &ti)
+            .unwrap_err()
+            .contains("several new candidates"));
     }
 
     #[test]
