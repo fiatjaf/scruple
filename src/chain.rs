@@ -16,7 +16,8 @@ use crate::crypto::{
 use crate::drivechain::{
     self, DrivechainState, LocalVote, PendingInput, TaggedKey, TaggedOutput, SLOTS,
 };
-use crate::drivechain_log::{self, BlockReport};
+use crate::drivechain_history::{BlockHistory, SlotVote, Totals};
+use crate::drivechain_log::BlockReport;
 use crate::mergemine::MergeMineCommitment;
 use crate::params::{
     is_supported_addr_version, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1,
@@ -30,8 +31,8 @@ use crate::pow::{
     RandomXMiner, RandomXMode, U256,
 };
 use crate::storage::{
-    ActiveChainUpdate, BlockCommit, BlockUndo, ChainStore, StorageError, StoredHeaderEntry,
-    FLAG_BODY_VALIDATED, FLAG_HAS_BODY,
+    ActiveChainUpdate, BlockCommit, BlockUndo, ChainStore, RebuiltDrivechain, StorageError,
+    StoredHeaderEntry, FLAG_BODY_VALIDATED, FLAG_HAS_BODY,
 };
 use crate::types::{
     rbf_shrink_sighash, Block, BlockHeader, DoubleSpendProof, OutPoint, Output, RbfShrinkProof,
@@ -654,8 +655,8 @@ impl ChainState {
         Ok(chain)
     }
 
-    /// Rebuild the active chain's drivechain states when the database was written by a node that
-    /// predates the drivechain (or the rebuild was interrupted): replay `drivechain::apply_block`
+    /// Rebuild the active chain's drivechain states and history when the database was written by a
+    /// node that predates them (or the rebuild was interrupted): replay `drivechain::apply_block`
     /// over every stored block, resolving inputs from the undo records. If an accepted block breaks
     /// the drivechain rules, rewind the active chain to its parent and mark it invalid so normal
     /// sync moves to the valid chain.
@@ -673,8 +674,10 @@ impl ChainState {
 
         let initial = drivechain::initial_state();
         let mut prev: Option<DrivechainState> = None;
+        let mut totals = Totals::default();
         let mut batch = Vec::with_capacity(BATCH);
         let mut invalid: Option<(u64, Hash32, String)> = None;
+        self.store.clear_drivechain_history()?;
         for h in 1..=self.tip_entry.height {
             let hash = self.store.get_active_hash_at(h)?.ok_or_else(|| {
                 StorageError::Corrupt(format!("missing active hash at height {h}"))
@@ -686,7 +689,7 @@ impl ChainState {
                 StorageError::Corrupt(format!("missing undo record at height {h}"))
             })?;
             // Intra-block chaining is forbidden, so the undo record holds every spent input.
-            let spent: HashMap<OutPoint, Utxo> = undo.spent.into_iter().collect();
+            let spent: HashMap<OutPoint, Utxo> = undo.spent.iter().cloned().collect();
             let resolved = block.transactions[1..]
                 .iter()
                 .map(|tx| {
@@ -712,7 +715,23 @@ impl ChainState {
             {
                 Ok(state) => {
                     let after = state.treasury.is_some().then_some(state);
-                    batch.push((hash, prev.take(), after.clone()));
+                    let history = BlockHistory::derive(
+                        &self.params,
+                        h,
+                        &block,
+                        &undo.spent,
+                        prev.as_ref(),
+                        after.as_ref(),
+                        totals,
+                    );
+                    totals = history.totals;
+                    batch.push(RebuiltDrivechain {
+                        height: h,
+                        hash,
+                        before: prev.take(),
+                        after: after.clone(),
+                        history,
+                    });
                     prev = after;
                 }
                 Err(e) => {
@@ -721,7 +740,7 @@ impl ChainState {
                 }
             }
             if batch.len() >= BATCH {
-                self.store.put_drivechain_states(&batch, None)?;
+                self.store.put_drivechain(&batch, None)?;
                 batch.clear();
             }
         }
@@ -729,16 +748,16 @@ impl ChainState {
         match invalid {
             None => {
                 self.store
-                    .put_drivechain_states(&batch, Some(&self.tip_entry.hash))?;
+                    .put_drivechain(&batch, Some(&self.tip_entry.hash))?;
                 if self.tip_entry.height > 0 {
                     eprintln!(
-                        "[chain] rebuilt drivechain state over heights 1..={}",
+                        "[chain] rebuilt drivechain state and history over heights 1..={}",
                         self.tip_entry.height
                     );
                 }
             }
             Some((h, hash, e)) => {
-                self.store.put_drivechain_states(&batch, None)?;
+                self.store.put_drivechain(&batch, None)?;
                 eprintln!(
                     "[chain] active block {} at height {h} breaks the drivechain rules ({e}); rewinding to height {}",
                     hex::encode(hash),
@@ -800,6 +819,7 @@ impl ChainState {
                 utxos_added,
                 txindex_update: self.txindex.then(|| (txindex_removed, Vec::new())),
                 validated_side_hashes: Vec::new(),
+                drivechain_history: Vec::new(),
             }),
             prune_keep_blocks: None,
         })?;
@@ -1173,6 +1193,12 @@ impl ChainState {
             .map(|e| e.header)
     }
 
+    /// The height of block `hash`, if it is in the active chain.
+    pub fn active_height_of(&self, hash: &Hash32) -> Option<u64> {
+        let height = self.store.get_header_entry(hash).ok()??.height;
+        (self.hash_at_height(height) == Some(*hash)).then_some(height)
+    }
+
     pub fn get_header_by_height(&self, height: u64) -> Option<BlockHeader> {
         let hash = self.hash_at_height(height)?;
         self.get_header(&hash)
@@ -1526,22 +1552,51 @@ impl ChainState {
         std::mem::take(&mut self.block_reports)
     }
 
-    fn block_report(
+    /// What the valid `block` did to the drivechain, given the slots' `totals` before it.
+    fn block_history(
         &self,
         height: u64,
-        hash: Hash32,
         block: &Block,
         undo: &BlockUndo,
-    ) -> BlockReport {
-        drivechain_log::report_block(
+        totals: Totals,
+    ) -> BlockHistory {
+        BlockHistory::derive(
             &self.params,
             height,
-            hash,
             block,
             &undo.spent,
             undo.drivechain_before.as_ref(),
             undo.drivechain.as_ref(),
+            totals,
         )
+    }
+
+    /// What the active block at `height` did to the drivechain. Available from genesis on, even
+    /// for pruned blocks.
+    pub fn drivechain_history_at(&self, height: u64) -> Result<BlockHistory, ChainError> {
+        Ok(self.store.drivechain_history_at(height)?)
+    }
+
+    /// See [`ChainStore::scan_drivechain_events`].
+    pub fn scan_drivechain_events(
+        &self,
+        heights: std::ops::RangeInclusive<u64>,
+        oldest_first: bool,
+        f: impl FnMut(u64, BlockHistory) -> bool,
+    ) -> Result<(), ChainError> {
+        Ok(self
+            .store
+            .scan_drivechain_events(heights, oldest_first, f)?)
+    }
+
+    /// See [`ChainStore::scan_drivechain_votes`].
+    pub fn scan_drivechain_votes(
+        &self,
+        heights: std::ops::RangeInclusive<u64>,
+        oldest_first: bool,
+        f: impl FnMut(u64, Vec<SlotVote>) -> bool,
+    ) -> Result<(), ChainError> {
+        Ok(self.store.scan_drivechain_votes(heights, oldest_first, f)?)
     }
 
     /// Drain non-coinbase txids newly confirmed on the active chain (covering both normal tip
@@ -4222,6 +4277,7 @@ impl ChainState {
         let mut disconnected_txs: Vec<Transaction> = Vec::new();
         let mut confirmed_txids: Vec<Hash32> = Vec::new();
         let mut block_reports: Vec<BlockReport> = Vec::new();
+        let mut histories: Vec<(u64, BlockHistory)> = Vec::new();
         self.block_reports.clear();
         let mut staged_only = false;
         let active_update = if extends_tip {
@@ -4244,7 +4300,10 @@ impl ChainState {
                 }
             };
             if became_tip {
-                block_reports.push(self.block_report(height, hash, &block, &undo));
+                let totals = self.store.drivechain_totals_at(height - 1)?;
+                let h = self.block_history(height, &block, &undo, totals);
+                block_reports.push(BlockReport::new(&self.params, height, hash, &h));
+                histories.push((height, h));
                 confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
                 let (utxos_removed, utxos_added) = overlay.into_diff();
                 let txindex_update = if self.txindex {
@@ -4268,6 +4327,7 @@ impl ChainState {
                     utxos_added,
                     txindex_update,
                     validated_side_hashes: Vec::new(),
+                    drivechain_history: histories,
                 })
             } else {
                 None
@@ -4308,6 +4368,7 @@ impl ChainState {
                 } else {
                     None
                 };
+                let mut running_totals = self.store.drivechain_totals_at(fork_height)?;
                 let mut txindex_removed: Vec<Hash32> = Vec::new();
                 let mut txindex_added: Vec<(Hash32, u64, u32)> = Vec::new();
 
@@ -4368,7 +4429,10 @@ impl ChainState {
                         }
                     };
                     if became_tip {
-                        block_reports.push(self.block_report(sh, *shash, &sblk, &su));
+                        let h = self.block_history(sh, &sblk, &su, running_totals);
+                        running_totals = h.totals;
+                        block_reports.push(BlockReport::new(&self.params, sh, *shash, &h));
+                        histories.push((sh, h));
                         confirmed_txids.extend(Self::confirmed_txids_in_block(&sblk));
                         if self.txindex {
                             for (i, tx) in sblk.transactions.iter().enumerate() {
@@ -4398,7 +4462,9 @@ impl ChainState {
                     }
                 };
                 if became_tip {
-                    block_reports.push(self.block_report(height, hash, &block, &new_undo));
+                    let h = self.block_history(height, &block, &new_undo, running_totals);
+                    block_reports.push(BlockReport::new(&self.params, height, hash, &h));
+                    histories.push((height, h));
                     confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
                     if self.txindex {
                         for (i, tx) in block.transactions.iter().enumerate() {
@@ -4426,6 +4492,7 @@ impl ChainState {
                         utxos_added,
                         txindex_update,
                         validated_side_hashes: side_hashes,
+                        drivechain_history: histories,
                     })
                 } else {
                     None
@@ -6369,7 +6436,12 @@ mod tests {
         let (pk, sk) = crate::crypto::generate_keypair_from_seed([0x11; 32]);
         let addr = crate::crypto::address_hash_from_pubkey(&pk);
 
-        let (tip, state, undo_states) = {
+        let history = |chain: &ChainState| -> Vec<BlockHistory> {
+            (0..=chain.height())
+                .map(|h| chain.drivechain_history_at(h).unwrap())
+                .collect()
+        };
+        let (tip, state, undo_states, old_history) = {
             let mut chain = ChainState::open(params, &dir, &mut pow).unwrap();
             for _ in 0..3 {
                 chain.mine_one_block(addr, &mut pow).unwrap();
@@ -6394,7 +6466,14 @@ mod tests {
             }
             let state = chain.drivechain_state().unwrap();
             assert!(state.treasury.is_some());
-            (chain.tip_hash(), state, drivechain_undo_states(&chain))
+            let blocks = history(&chain);
+            assert!(blocks[4].treasury_created);
+            (
+                chain.tip_hash(),
+                state,
+                drivechain_undo_states(&chain),
+                blocks,
+            )
         };
 
         // An older node wrote no drivechain states and no marker.
@@ -6406,6 +6485,7 @@ mod tests {
         assert_eq!(chain.tip_hash(), tip);
         assert_eq!(chain.drivechain_state().unwrap(), state);
         assert_eq!(drivechain_undo_states(&chain), undo_states);
+        assert_eq!(history(&chain), old_history);
         assert_eq!(chain.store.drivechain_tip_hash().unwrap(), Some(tip));
         chain.mine_one_block(addr, &mut pow).unwrap();
         assert_eq!(chain.height(), 7);
@@ -6502,6 +6582,7 @@ mod tests {
                         utxos_added,
                         txindex_update: None,
                         validated_side_hashes: Vec::new(),
+                        drivechain_history: Vec::new(),
                     }),
                     prune_keep_blocks: None,
                 })

@@ -9,6 +9,7 @@ use thiserror::Error;
 use crate::codec::{Decoder, Encoder};
 use crate::crypto::Hash32;
 use crate::drivechain::DrivechainState;
+use crate::drivechain_history::{BlockHistory, SlotVote, Totals};
 use crate::pow::U256;
 use crate::types::{Block, BlockHeader, OutPoint, Output, Utxo};
 
@@ -30,6 +31,15 @@ const INVALID_HEADERS_TABLE: TableDefinition<&[u8; 32], u8> =
 /// (32 B/key, survives UTXO spends and pruning so BIP-44 gap-limit recovery never stops early).
 const SEEN_ADDRS_TABLE: TableDefinition<&[u8; 32], u8> = TableDefinition::new("seen_addrs");
 
+/// Active height -> `BlockHistory::encode_events`, for the blocks something happened to the
+/// drivechain in. Never pruned, so together with the marker below a missing height means nothing
+/// happened there.
+const DRIVECHAIN_EVENTS_TABLE: TableDefinition<u64, &[u8]> =
+    TableDefinition::new("drivechain_events");
+/// Active height -> `BlockHistory::encode_votes`, for the blocks with live peg-out candidates.
+const DRIVECHAIN_VOTES_TABLE: TableDefinition<u64, &[u8]> =
+    TableDefinition::new("drivechain_votes");
+
 const META_SCHEMA_VERSION: &str = "schema_version";
 const META_GENESIS_HASH: &str = "genesis_hash";
 const META_TIP_HASH: &str = "tip_hash";
@@ -39,10 +49,10 @@ const META_BEST_HEADER_HEIGHT: &str = "best_header_height";
 const META_PRUNED_BELOW_HEIGHT: &str = "pruned_below_height";
 const META_TXINDEX_TIP_HASH: &str = "txindex_tip_hash";
 const META_SEEN_ADDRS_TIP_HASH: &str = "seen_addrs_tip_hash";
-/// Active tip up to which every active undo record carries its drivechain states. Absent on
-/// databases written by nodes that predate the drivechain, candidate bonds or per-candidate voting
-/// windows (whose states lack them or followed other rules), so those rebuild their states.
-const META_DRIVECHAIN_TIP_HASH: &str = "drivechain_tip_hash_v3";
+/// Active tip up to which every active undo record carries its drivechain states and the
+/// drivechain history is complete. Absent on databases written by nodes that predate either (or
+/// whose states followed other rules), so those rebuild both.
+const META_DRIVECHAIN_TIP_HASH: &str = "drivechain_tip_hash_v4";
 
 /// Bitflags stored on each header entry in `HEADERS_TABLE`.
 pub const FLAG_HAS_BODY: u8 = 0x01;
@@ -174,6 +184,19 @@ pub struct ActiveChainUpdate {
     /// Side-branch block hashes newly body-validated during a reorg whose `HEADERS_TABLE` flags
     /// must be atomically upgraded to `FLAG_HAS_BODY | FLAG_BODY_VALIDATED`.
     pub validated_side_hashes: Vec<Hash32>,
+    /// What the newly connected blocks did to the drivechain, by height. Whatever was stored for
+    /// their heights or above the new tip is replaced.
+    pub drivechain_history: Vec<(u64, BlockHistory)>,
+}
+
+/// A drivechain state rebuilt by replaying the chain: the states before and after the block
+/// `hash`, and what it did.
+pub struct RebuiltDrivechain {
+    pub height: u64,
+    pub hash: Hash32,
+    pub before: Option<DrivechainState>,
+    pub after: Option<DrivechainState>,
+    pub history: BlockHistory,
 }
 
 /// Atomic block commit descriptor (handles both side-branch blocks and active-tip extensions/reorgs).
@@ -236,6 +259,8 @@ impl ChainStore {
             let _ = w.open_table(TX_INDEX_TABLE)?;
             let _ = w.open_table(INVALID_HEADERS_TABLE)?;
             let _ = w.open_table(SEEN_ADDRS_TABLE)?;
+            let _ = w.open_table(DRIVECHAIN_EVENTS_TABLE)?;
+            let _ = w.open_table(DRIVECHAIN_VOTES_TABLE)?;
         }
         w.commit()?;
         Ok(())
@@ -342,6 +367,8 @@ impl ChainStore {
             let tx_tbl = w.open_table(TX_INDEX_TABLE)?;
             let invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
             let seen_tbl = w.open_table(SEEN_ADDRS_TABLE)?;
+            let dc_events_tbl = w.open_table(DRIVECHAIN_EVENTS_TABLE)?;
+            let dc_votes_tbl = w.open_table(DRIVECHAIN_VOTES_TABLE)?;
 
             // Fail closed on partial/logical DB corruption: if `META_GENESIS_HASH` is absent,
             // every table must be empty before seeding a fresh genesis database.
@@ -356,12 +383,15 @@ impl ChainStore {
                 || !tx_tbl.is_empty()?
                 || !invalid_tbl.is_empty()?
                 || !seen_tbl.is_empty()?
+                || !dc_events_tbl.is_empty()?
+                || !dc_votes_tbl.is_empty()?
             {
                 return Err(StorageError::Corrupt(
                     "missing genesis_hash metadata in non-empty database".into(),
                 ));
             }
             drop((utxo_tbl, addr_tbl, tx_tbl, invalid_tbl, seen_tbl));
+            drop((dc_events_tbl, dc_votes_tbl));
 
             hdr_tbl.insert(&expected_hash, encoded_entry.as_slice())?;
             active_tbl.insert(0u64, &expected_hash)?;
@@ -683,31 +713,43 @@ impl ChainStore {
         }
     }
 
-    /// Overwrite the drivechain states `(hash, before, after)` of existing undo records and, with
-    /// `synced_tip`, record that the active chain's states are complete up to that tip.
-    pub fn put_drivechain_states(
+    /// Forget the drivechain history, before rebuilding it from genesis.
+    pub fn clear_drivechain_history(&self) -> Result<(), StorageError> {
+        let w = self.db.begin_write()?;
+        w.delete_table(DRIVECHAIN_EVENTS_TABLE)?;
+        w.delete_table(DRIVECHAIN_VOTES_TABLE)?;
+        w.open_table(DRIVECHAIN_EVENTS_TABLE)?;
+        w.open_table(DRIVECHAIN_VOTES_TABLE)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Overwrite the drivechain states of existing undo records, store the blocks' history and,
+    /// with `synced_tip`, record that both are complete for the active chain up to that tip.
+    pub fn put_drivechain(
         &self,
-        states: &[(Hash32, Option<DrivechainState>, Option<DrivechainState>)],
+        blocks: &[RebuiltDrivechain],
         synced_tip: Option<&Hash32>,
     ) -> Result<(), StorageError> {
         let w = self.db.begin_write()?;
         {
             let mut meta_tbl = w.open_table(META_TABLE)?;
             let mut undo_tbl = w.open_table(UNDO_TABLE)?;
-            for (hash, before, after) in states {
-                let mut undo = match undo_tbl.get(hash)? {
+            for b in blocks {
+                let mut undo = match undo_tbl.get(&b.hash)? {
                     Some(g) => decode_undo(g.value())?,
                     None => {
                         return Err(StorageError::Corrupt(format!(
                             "missing undo record for block {}",
-                            hex::encode(hash)
+                            hex::encode(b.hash)
                         )))
                     }
                 };
-                undo.drivechain_before = before.clone();
-                undo.drivechain = after.clone();
-                undo_tbl.insert(hash, encode_undo(&undo).as_slice())?;
+                undo.drivechain_before = b.before.clone();
+                undo.drivechain = b.after.clone();
+                undo_tbl.insert(&b.hash, encode_undo(&undo).as_slice())?;
             }
+            insert_drivechain_history(&w, blocks.iter().map(|b| (b.height, &b.history)))?;
             if let Some(tip) = synced_tip {
                 meta_tbl.insert(META_DRIVECHAIN_TIP_HASH, tip.as_slice())?;
             }
@@ -716,8 +758,90 @@ impl ChainStore {
         Ok(())
     }
 
+    /// What active block `height` did to the drivechain, votes included. Its totals are the ones
+    /// of the last block up to it that did something.
+    pub fn drivechain_history_at(&self, height: u64) -> Result<BlockHistory, StorageError> {
+        let r = self.db.begin_read()?;
+        let events = r.open_table(DRIVECHAIN_EVENTS_TABLE)?;
+        let mut h = match events.range(..=height)?.next_back() {
+            None => BlockHistory::default(),
+            Some(row) => {
+                let (k, v) = row?;
+                let found = decode_history(BlockHistory::decode_events(v.value()))?;
+                if k.value() == height {
+                    found
+                } else {
+                    BlockHistory {
+                        totals: found.totals,
+                        ..Default::default()
+                    }
+                }
+            }
+        };
+        if let Some(v) = r.open_table(DRIVECHAIN_VOTES_TABLE)?.get(height)? {
+            h.votes = decode_history(BlockHistory::decode_votes(v.value()))?;
+        }
+        Ok(h)
+    }
+
+    /// Every slot's totals after active block `height`.
+    pub fn drivechain_totals_at(&self, height: u64) -> Result<Totals, StorageError> {
+        Ok(self.drivechain_history_at(height)?.totals)
+    }
+
+    /// Call `f` with each block in `heights` that has drivechain events (without its votes), in
+    /// order or from the newest, until it returns `false`.
+    pub fn scan_drivechain_events(
+        &self,
+        heights: std::ops::RangeInclusive<u64>,
+        oldest_first: bool,
+        mut f: impl FnMut(u64, BlockHistory) -> bool,
+    ) -> Result<(), StorageError> {
+        self.scan_heights(DRIVECHAIN_EVENTS_TABLE, heights, oldest_first, |h, v| {
+            Ok(f(h, decode_history(BlockHistory::decode_events(v))?))
+        })
+    }
+
+    /// Like [`Self::scan_drivechain_events`], with the votes of each block that has any.
+    pub fn scan_drivechain_votes(
+        &self,
+        heights: std::ops::RangeInclusive<u64>,
+        oldest_first: bool,
+        mut f: impl FnMut(u64, Vec<SlotVote>) -> bool,
+    ) -> Result<(), StorageError> {
+        self.scan_heights(DRIVECHAIN_VOTES_TABLE, heights, oldest_first, |h, v| {
+            Ok(f(h, decode_history(BlockHistory::decode_votes(v))?))
+        })
+    }
+
+    fn scan_heights(
+        &self,
+        table: TableDefinition<u64, &[u8]>,
+        heights: std::ops::RangeInclusive<u64>,
+        oldest_first: bool,
+        mut f: impl FnMut(u64, &[u8]) -> Result<bool, StorageError>,
+    ) -> Result<(), StorageError> {
+        if heights.is_empty() {
+            return Ok(());
+        }
+        let r = self.db.begin_read()?;
+        let t = r.open_table(table)?;
+        let mut rows = t.range(heights)?;
+        while let Some(row) = if oldest_first {
+            rows.next()
+        } else {
+            rows.next_back()
+        } {
+            let (k, v) = row?;
+            if !f(k.value(), v.value())? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Test-only helper making the database look like one written by a node that predates the
-    /// drivechain: no drivechain states in any undo record and no drivechain marker.
+    /// drivechain: no drivechain states in any undo record, no history and no drivechain marker.
     #[cfg(test)]
     pub(crate) fn test_forget_drivechain_states(&self) {
         let w = self.db.begin_write().unwrap();
@@ -738,6 +862,7 @@ impl ChainStore {
             meta_tbl.remove(META_DRIVECHAIN_TIP_HASH).unwrap();
         }
         w.commit().unwrap();
+        self.clear_drivechain_history().unwrap();
     }
 
     /// Atomically rebuild `TX_INDEX_TABLE` across the entire active chain (`0..=tip_height`)
@@ -1107,6 +1232,19 @@ impl ChainStore {
                         hdr_tbl.insert(shash, bytes.as_slice())?;
                     }
                 }
+                {
+                    let mut events = w.open_table(DRIVECHAIN_EVENTS_TABLE)?;
+                    let mut votes = w.open_table(DRIVECHAIN_VOTES_TABLE)?;
+                    let connected = active.active_height_updates.iter().map(|(h, _)| *h);
+                    for h in connected.chain(active.new_tip_height + 1..=active.old_tip_height) {
+                        events.remove(h)?;
+                        votes.remove(h)?;
+                    }
+                }
+                insert_drivechain_history(
+                    &w,
+                    active.drivechain_history.iter().map(|(h, b)| (*h, b)),
+                )?;
                 for (h, hash) in active.active_height_updates {
                     active_tbl.insert(h, &hash)?;
                 }
@@ -1325,6 +1463,27 @@ impl ChainStore {
         w.commit()?;
         Ok(removed)
     }
+}
+
+fn insert_drivechain_history<'a>(
+    w: &redb::WriteTransaction,
+    blocks: impl Iterator<Item = (u64, &'a BlockHistory)>,
+) -> Result<(), StorageError> {
+    let mut events = w.open_table(DRIVECHAIN_EVENTS_TABLE)?;
+    let mut votes = w.open_table(DRIVECHAIN_VOTES_TABLE)?;
+    for (height, b) in blocks {
+        if b.has_events() {
+            events.insert(height, b.encode_events().as_slice())?;
+        }
+        if !b.votes.is_empty() {
+            votes.insert(height, BlockHistory::encode_votes(&b.votes).as_slice())?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_history<T>(r: crate::codec::CodecResult<T>) -> Result<T, StorageError> {
+    r.map_err(|e| StorageError::Corrupt(format!("drivechain history: {e}")))
 }
 
 fn gc_stale_side_branches_in_tx(
@@ -1828,6 +1987,7 @@ mod tests {
                     utxos_added: vec![(op, utxo)],
                     txindex_update: None,
                     validated_side_hashes: vec![],
+                    drivechain_history: Vec::new(),
                 }),
                 prune_keep_blocks: None,
             })
@@ -2075,6 +2235,7 @@ mod tests {
                     utxos_added: vec![],
                     txindex_update: None,
                     validated_side_hashes: vec![],
+                    drivechain_history: Vec::new(),
                 }),
                 prune_keep_blocks: None,
             })

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Drivechain history:** nodes record what every block did to each drivechain slot since genesis (deposits, peg-out proposals, approvals, payouts, drops, refunds and votes) and serve it with the `drivechain_block`, `drivechain_history`, `drivechain_pegouts` and `drivechain_votes` RPCs and `scruple drivechain history | pegouts`. See `docs/drivechain-api.md`. Existing databases are indexed once at startup; pruned ones must be resynced.
+
 ## [0.1.1] - 2026-12-22
 
 Security patch release remediating all 8 verified findings from the `v0.1.0` security audit (#56–#59, PR #60) and updating `fips204` to `0.5.2` for `RUSTSEC-2026-0707` (no consensus changes; fully backward-compatible with existing nodes and eCash mints).

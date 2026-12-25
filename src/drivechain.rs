@@ -139,7 +139,7 @@ impl Bundle {
         blake3_domain(b"scruple-dc-bundle-v1", enc.as_slice())
     }
 
-    fn encode(&self, enc: &mut Encoder) {
+    pub(crate) fn encode(&self, enc: &mut Encoder) {
         enc.write_u8(self.receivers.len() as u8);
         for r in &self.receivers {
             enc.write_u8(r.addr_version);
@@ -148,7 +148,7 @@ impl Bundle {
         }
     }
 
-    fn decode(dec: &mut Decoder<'_>) -> CodecResult<Self> {
+    pub(crate) fn decode(dec: &mut Decoder<'_>) -> CodecResult<Self> {
         let n = dec.read_u8()? as usize;
         let receivers = (0..n)
             .map(|_| read_output(dec))
@@ -163,7 +163,7 @@ impl Bundle {
     }
 }
 
-fn write_bond(enc: &mut Encoder, bond: &Option<Output>) {
+pub(crate) fn write_bond(enc: &mut Encoder, bond: &Option<Output>) {
     match bond {
         None => enc.write_u8(0),
         Some(o) => {
@@ -175,7 +175,7 @@ fn write_bond(enc: &mut Encoder, bond: &Option<Output>) {
     }
 }
 
-fn read_bond(dec: &mut Decoder<'_>) -> CodecResult<Option<Output>> {
+pub(crate) fn read_bond(dec: &mut Decoder<'_>) -> CodecResult<Option<Output>> {
     match dec.read_u8()? {
         0 => Ok(None),
         _ => read_output(dec).map(Some),

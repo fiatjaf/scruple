@@ -599,4 +599,201 @@ fn drivechain_deposits_votes_withdrawals_and_refunds_across_nodes() {
         assert!(node.utxos(deposit).is_empty());
         assert_eq!(slot(&node.info(), 3)["balance"], 1_000_000);
     }
+
+    // Both nodes tell the same story about all of it.
+    for node in [&a, &b] {
+        check_history(node, r0);
+    }
+    assert_eq!(
+        a.call("drivechain_history", serde_json::json!({})),
+        b.call("drivechain_history", serde_json::json!({}))
+    );
+    let cli = |args: &[&str]| {
+        let mut all = vec!["drivechain", "--rpc", &a.rpc, "--cookie", &a.cookie];
+        all.extend(args);
+        run_cli(&all)
+    };
+    let out = cli(&["history", "--slot", "2"]);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(
+        out.starts_with("height 43 slot 2: refunded the proposal of bundle "),
+        "{out}"
+    );
+    let out = cli(&["pegouts", "--slot", "0"]);
+    assert!(
+        out.contains("height 22: paid at height 34, 10/10 votes"),
+        "{out}"
+    );
+    assert!(
+        out.contains("height 23: dropped at height 33 (no_votes)")
+            || out.contains("height 23: dropped at height 33 (hopeless)"),
+        "{out}"
+    );
+}
+
+/// Check the drivechain history RPCs against what the test above did.
+fn check_history(node: &Node, paid_to: Hash32) {
+    use scruple::drivechain_history::SlotBlock;
+    let all = |method: &str, list: &str, params: serde_json::Value| -> Vec<serde_json::Value> {
+        // One at a time, following the cursors, must give the same as all at once.
+        let mut p = params.clone();
+        let whole = node.call(method, p.clone());
+        assert!(whole["next_cursor"].is_null());
+        let mut paged = Vec::new();
+        p["limit"] = 1.into();
+        loop {
+            let v = node.call(method, p.clone());
+            paged.extend(v[list].as_array().unwrap().iter().cloned());
+            if v["next_cursor"].is_null() {
+                break;
+            }
+            p["cursor"] = v["next_cursor"].clone();
+        }
+        assert_eq!(&paged, whole[list].as_array().unwrap(), "{method} {params}");
+        paged
+    };
+    let events = |params| all("drivechain_history", "events", params);
+    let brief = |v: &[serde_json::Value]| -> Vec<(u64, u64, String)> {
+        v.iter()
+            .map(|e| {
+                (
+                    e["height"].as_u64().unwrap(),
+                    e["slot"].as_u64().unwrap(),
+                    e["kind"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let oldest = events(serde_json::json!({ "oldest_first": true }));
+    let mut sorted = brief(&oldest);
+    sorted.sort();
+    let want: Vec<_> = [
+        (6, 0, "deposit"),
+        (6, 1, "deposit"),
+        (22, 0, "proposed"),
+        (22, 1, "proposed"),
+        (23, 0, "proposed"),
+        (33, 0, "dropped"),
+        (33, 1, "dropped"),
+        (34, 0, "approved"),
+        (34, 0, "paid"),
+        (43, 2, "refunded"),
+        (45, 3, "deposit"),
+    ]
+    .map(|(h, s, k)| (h, s, k.to_string()))
+    .to_vec();
+    assert_eq!(sorted, want);
+    let mut newest = events(serde_json::json!({}));
+    newest.reverse();
+    assert_eq!(newest, oldest);
+
+    let some = events(serde_json::json!({
+        "slot": 0, "kinds": ["paid", "dropped"], "from_height": 33, "to_height": 34,
+    }));
+    assert_eq!(
+        brief(&some),
+        [(34, 0, "paid".to_string()), (33, 0, "dropped".to_string())]
+    );
+    let paid = &some[0];
+    assert_eq!(paid["amount"], 40_000_000);
+    assert_eq!(paid["bond"]["amount"], 100_000);
+    let tx = node.call(
+        "get_block",
+        serde_json::json!({ "hash": paid["hash"], "verbose": false }),
+    );
+    assert!(tx["txids"].as_array().unwrap().contains(&paid["txid"]));
+    assert_eq!(tx["timestamp"], paid["timestamp"]);
+    let of_bundle = events(serde_json::json!({ "bundle": paid["bundle"] }));
+    assert_eq!(of_bundle.len(), 3);
+
+    let pegouts = all("drivechain_pegouts", "pegouts", serde_json::json!({}));
+    let lives: Vec<_> = pegouts
+        .iter()
+        .map(|p| {
+            (
+                p["slot"].as_u64().unwrap(),
+                p["proposed"]["height"].as_u64().unwrap(),
+                p["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lives,
+        [(0, 23, "dropped"), (1, 22, "dropped"), (0, 22, "paid")]
+    );
+    let one = &pegouts[2];
+    assert_eq!(one["votes"], 10);
+    assert_eq!(one["approved"]["height"], 34);
+    assert_eq!(one["paid"]["txid"], paid["txid"]);
+    assert!(one["dropped"].is_null());
+    let dropped = all(
+        "drivechain_pegouts",
+        "pegouts",
+        serde_json::json!({ "status": ["dropped"], "slot": 1 }),
+    );
+    assert_eq!(dropped, [pegouts[1].clone()]);
+    let single = all(
+        "drivechain_pegouts",
+        "pegouts",
+        serde_json::json!({ "slot": 0, "height": 22 }),
+    );
+    assert_eq!(single, std::slice::from_ref(one));
+
+    let votes = all(
+        "drivechain_votes",
+        "votes",
+        serde_json::json!({ "bundle": paid["bundle"], "oldest_first": true }),
+    );
+    assert_eq!(votes.len(), 33 - 22 + 1);
+    assert_eq!(votes[0]["vote"], "up");
+    assert_eq!(votes[1]["tally"].as_array().unwrap().len(), 2);
+    assert_eq!(votes[1]["bundle"], pegouts[0]["bundle"]);
+
+    // What a sidechain sees: slot 0 paid its peg-out, without the bond, and slot 1 nothing.
+    let block = node.call("drivechain_block", serde_json::json!({ "height": 34 }));
+    let by_hash = node.call(
+        "drivechain_block",
+        serde_json::json!({ "hash": block["hash"] }),
+    );
+    assert_eq!(by_hash, block);
+    let slot0 = SlotBlock::from_json(&block, 0).unwrap();
+    assert_eq!(slot0.payouts, [Output::new_v1(paid_to, 40_000_000)]);
+    assert!(SlotBlock::from_json(&block, 1).unwrap().payouts.is_empty());
+    let empty = node.call("drivechain_block", serde_json::json!({ "height": 40 }));
+    assert_eq!(empty["events"], serde_json::json!([]));
+    assert_eq!(empty["slots"][0]["paid"], 40_000_000);
+    let block = node.call("drivechain_block", serde_json::json!({ "height": 6 }));
+    let slot1 = SlotBlock::from_json(&block, 1).unwrap();
+    assert_eq!(slot1.deposits, [([0xd1; 32], 30_000_000)]);
+    let info = node.info();
+    for (i, s) in info["slots"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(s["totals"]["balance"], s["balance"], "slot {i}");
+    }
+    assert_eq!(slot(&info, 0)["totals"]["dropped"], 1);
+
+    for (method, bad) in [
+        ("drivechain_block", serde_json::json!({})),
+        ("drivechain_block", serde_json::json!({ "height": 9_999 })),
+        (
+            "drivechain_block",
+            serde_json::json!({ "hash": "ab".repeat(32) }),
+        ),
+        (
+            "drivechain_history",
+            serde_json::json!({ "kinds": ["nope"] }),
+        ),
+        ("drivechain_history", serde_json::json!({ "limit": 0 })),
+        ("drivechain_history", serde_json::json!({ "cursor": "x" })),
+        ("drivechain_history", serde_json::json!({ "slot": 6 })),
+        (
+            "drivechain_pegouts",
+            serde_json::json!({ "status": "paid" }),
+        ),
+    ] {
+        assert!(
+            call_rpc(&node.rpc, method, bad.clone(), Some(&node.cookie)).is_err(),
+            "{method} {bad}"
+        );
+    }
 }

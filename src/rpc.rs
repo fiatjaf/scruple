@@ -18,6 +18,9 @@ use crate::crypto::{
     parse_address_with_network, validate_public_key_curve, Hash32, PK_LEN,
 };
 use crate::drivechain::{self, Bundle, LocalVote, TaggedKey, TaggedOutput, SLOTS};
+use crate::drivechain_history::{
+    Cast, Event, EventKind, Pegout, PegoutStatus, PegoutTracker, Refunded, SlotTotals, SlotVote,
+};
 use crate::mergemine::{self, MergeMineCommitment};
 use crate::p2p::{NodeContext, MAX_TX_BUMP_LEN};
 use crate::params::{
@@ -1836,6 +1839,10 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
     match method {
         "drivechain_info" => {
             let state = c.drivechain_state();
+            let totals = match c.drivechain_history_at(c.height()) {
+                Ok(h) => h.totals,
+                Err(e) => return err_resp(e.to_string()),
+            };
             let slots: Vec<serde_json::Value> = state
                 .as_ref()
                 .map(|st| {
@@ -1846,6 +1853,7 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
                             serde_json::json!({
                                 "slot": i,
                                 "balance": s.balance,
+                                "totals": totals_json(&totals[i]),
                                 "candidates": s.candidates.iter().enumerate().map(|(j, cand)| {
                                     let mut v = bundle_json(net, &cand.bundle);
                                     v["index"] = j.into();
@@ -1980,6 +1988,431 @@ fn drivechain_rpc(ctx: &Arc<NodeContext>, method: &str, params: &serde_json::Val
     }
 }
 
+/// Most results of one drivechain history request, and how many it returns if not told.
+const MAX_DRIVECHAIN_RESULTS: usize = 1_000;
+const DEFAULT_DRIVECHAIN_RESULTS: usize = 100;
+
+fn opt_u64(params: &serde_json::Value, key: &str) -> Result<Option<u64>, String> {
+    match params.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a non-negative integer")),
+    }
+}
+
+/// The names in the optional array `key`, all of which must be in `known`.
+fn opt_names(
+    params: &serde_json::Value,
+    key: &str,
+    known: &[&'static str],
+) -> Result<Option<Vec<&'static str>>, String> {
+    let Some(v) = params.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let err = || format!("'{key}' must be an array of: {}", known.join(", "));
+    v.as_array()
+        .ok_or_else(err)?
+        .iter()
+        .map(|n| known.iter().copied().find(|k| n.as_str() == Some(k)))
+        .collect::<Option<Vec<_>>>()
+        .map(Some)
+        .ok_or_else(err)
+}
+
+/// What the drivechain history RPCs have in common: `{slot?, bundle?, from_height?, to_height?,
+/// oldest_first?, limit?, cursor?}`. A cursor is the `height:position` of the last result seen.
+struct HistoryQuery {
+    slot: Option<u8>,
+    bundle: Option<Hash32>,
+    from: u64,
+    to: u64,
+    oldest_first: bool,
+    limit: usize,
+    cursor: Option<(u64, u64)>,
+}
+
+impl HistoryQuery {
+    fn parse(params: &serde_json::Value, tip: u64) -> Result<Self, String> {
+        let slot = match params.get("slot") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(_) => Some(parse_drivechain_slot(params)?),
+        };
+        let bundle = match params.get("bundle") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(parse_hash32_hex(
+                v.as_str().ok_or("'bundle' must be a bundle id")?,
+                "bundle",
+            )?),
+        };
+        let oldest_first = match params.get("oldest_first") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(v) => v.as_bool().ok_or("'oldest_first' must be a boolean")?,
+        };
+        let limit = opt_u64(params, "limit")?.unwrap_or(DEFAULT_DRIVECHAIN_RESULTS as u64);
+        if !(1..=MAX_DRIVECHAIN_RESULTS as u64).contains(&limit) {
+            return Err(format!("'limit' must be 1 to {MAX_DRIVECHAIN_RESULTS}"));
+        }
+        let cursor = match params.get("cursor") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .and_then(|s| s.split_once(':'))
+                    .and_then(|(h, i)| Some((h.parse().ok()?, i.parse().ok()?)))
+                    .ok_or("'cursor' must be a 'next_cursor' from an earlier reply")?,
+            ),
+        };
+        Ok(Self {
+            slot,
+            bundle,
+            from: opt_u64(params, "from_height")?.unwrap_or(0),
+            to: opt_u64(params, "to_height")?.unwrap_or(tip).min(tip),
+            oldest_first,
+            limit: limit as usize,
+            cursor,
+        })
+    }
+
+    /// The heights left to look at.
+    fn heights(&self) -> std::ops::RangeInclusive<u64> {
+        match self.cursor {
+            None => self.from..=self.to,
+            Some((h, _)) if self.oldest_first => self.from.max(h)..=self.to,
+            Some((h, _)) => self.from..=self.to.min(h),
+        }
+    }
+
+    /// Whether `at` comes after the cursor.
+    fn is_next(&self, at: (u64, u64)) -> bool {
+        self.cursor
+            .is_none_or(|c| if self.oldest_first { at > c } else { at < c })
+    }
+
+    /// Cut `found`, which may hold one more than `limit`, and tell where to go on from.
+    fn page<T>(&self, found: &mut Vec<((u64, u64), T)>) -> serde_json::Value {
+        if found.len() <= self.limit {
+            return serde_json::Value::Null;
+        }
+        found.truncate(self.limit);
+        let (h, i) = found[self.limit - 1].0;
+        format!("{h}:{i}").into()
+    }
+}
+
+fn totals_json(t: &SlotTotals) -> serde_json::Value {
+    serde_json::json!({
+        "balance": t.balance,
+        "deposits": t.deposits,
+        "deposited": t.deposited,
+        "proposals": t.proposals,
+        "bonds": t.bonds,
+        "payouts": t.payouts,
+        "paid": t.paid,
+        "bonds_returned": t.bonds_returned,
+        "dropped": t.dropped,
+    })
+}
+
+/// JSON of an event, without where it happened.
+fn event_json(c: &ChainState, height: u64, e: &Event) -> serde_json::Value {
+    let net = c.params.network;
+    let mut v = match e.kind.bundle() {
+        Some(b) => bundle_json(net, b),
+        None => serde_json::json!({}),
+    };
+    v["kind"] = e.kind.name().into();
+    v["slot"] = e.slot.into();
+    v["txid"] = e.txid.map(hex::encode).into();
+    match &e.kind {
+        EventKind::Deposit {
+            dest,
+            amount,
+            outpoint,
+        } => {
+            v["dest"] = hex::encode(dest).into();
+            v["amount"] = (*amount).into();
+            v["outpoint"] = serde_json::json!(outpoint);
+        }
+        EventKind::Proposed {
+            bond,
+            refund,
+            outpoint,
+            ..
+        } => {
+            v["bond"] = bond_json(net, refund);
+            v["bond_amount"] = (*bond).into();
+            v["deadline"] = height.saturating_add(c.params.drivechain_period).into();
+            v["outpoint"] = serde_json::json!(outpoint);
+        }
+        EventKind::ExtraBond {
+            amount, outpoint, ..
+        } => {
+            v["bond_amount"] = (*amount).into();
+            v["outpoint"] = serde_json::json!(outpoint);
+        }
+        EventKind::Approved { bond, votes, .. } => {
+            v["bond"] = bond_json(net, bond);
+            v["votes"] = (*votes).into();
+        }
+        EventKind::Paid { bond, .. } => v["bond"] = bond_json(net, bond),
+        EventKind::Dropped { reason, votes, .. } => {
+            v["reason"] = reason.name().into();
+            v["votes"] = (*votes).into();
+        }
+        EventKind::Refunded {
+            what,
+            amount,
+            outpoint,
+        } => {
+            match what {
+                Refunded::Deposit(dest) => {
+                    v["what"] = "deposit".into();
+                    v["dest"] = hex::encode(dest).into();
+                    v["amount"] = (*amount).into();
+                }
+                Refunded::Proposal(_) => {
+                    v["what"] = "proposal".into();
+                    v["bond_amount"] = (*amount).into();
+                }
+            }
+            v["outpoint"] = serde_json::json!(outpoint);
+        }
+    }
+    v
+}
+
+fn vote_json(v: &SlotVote) -> serde_json::Value {
+    let (vote, bundle) = match v.cast {
+        Cast::Abstain => ("abstain", None),
+        Cast::Down => ("down", None),
+        Cast::Up(id) => ("up", Some(hex::encode(id))),
+    };
+    serde_json::json!({
+        "slot": v.slot,
+        "vote": vote,
+        "bundle": bundle,
+        "tally": v.tally.iter().map(|(id, votes)| serde_json::json!({
+            "bundle": hex::encode(id),
+            "votes": votes,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `{height, hash, timestamp}` of an active block, merged into `v`.
+fn add_block_ref(c: &ChainState, height: u64, v: &mut serde_json::Value) {
+    let header = c.get_header_by_height(height);
+    v["height"] = height.into();
+    v["hash"] = c.hash_at_height(height).map(hex::encode).into();
+    v["timestamp"] = header.map(|h| h.timestamp).into();
+}
+
+/// Everything the drivechain did in one active block: what a sidechain node needs to follow its
+/// slot (see `drivechain_history::SlotBlock`), and an explorer to show the block.
+fn drivechain_block(
+    c: &ChainState,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let height = match params.get("hash").filter(|v| !v.is_null()) {
+        Some(h) => {
+            let hash = parse_hash32_hex(h.as_str().ok_or("'hash' must be a string")?, "hash")?;
+            c.active_height_of(&hash)
+                .ok_or_else(|| format!("block {} is not in the active chain", hex::encode(hash)))?
+        }
+        None => opt_u64(params, "height")?.ok_or("provide either 'height' or 'hash'")?,
+    };
+    let header = c
+        .get_header_by_height(height)
+        .ok_or_else(|| format!("block not found at height {height}"))?;
+    let h = c.drivechain_history_at(height).map_err(|e| e.to_string())?;
+    let mut v = serde_json::json!({
+        "prev_hash": hex::encode(header.prev_hash),
+        "confirmations": c.height() - height + 1,
+        "treasury_created": h.treasury_created,
+        "events": h.events.iter().map(|e| event_json(c, height, e)).collect::<Vec<_>>(),
+        "votes": h.votes.iter().map(vote_json).collect::<Vec<_>>(),
+        "slots": h.totals.iter().enumerate().map(|(i, t)| {
+            let mut v = totals_json(t);
+            v["slot"] = i.into();
+            v
+        }).collect::<Vec<_>>(),
+    });
+    add_block_ref(c, height, &mut v);
+    Ok(v)
+}
+
+/// The events of all blocks, newest first unless told otherwise.
+fn drivechain_history(
+    c: &ChainState,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let q = HistoryQuery::parse(params, c.height())?;
+    let kinds = opt_names(params, "kinds", &EventKind::NAMES)?;
+    let mut found: Vec<((u64, u64), (Event, u64))> = Vec::new();
+    c.scan_drivechain_events(q.heights(), q.oldest_first, |height, b| {
+        let mut events: Vec<(u64, Event)> = (0..).zip(b.events).collect();
+        if !q.oldest_first {
+            events.reverse();
+        }
+        for (i, e) in events {
+            let matches = q.is_next((height, i))
+                && q.slot.is_none_or(|s| s == e.slot)
+                && kinds.as_ref().is_none_or(|k| k.contains(&e.kind.name()))
+                && q.bundle
+                    .is_none_or(|id| e.kind.bundle().is_some_and(|b| b.id() == id));
+            if matches {
+                let balance = b.totals[e.slot as usize].balance;
+                found.push(((height, i), (e, balance)));
+            }
+        }
+        found.len() <= q.limit
+    })
+    .map_err(|e| e.to_string())?;
+    let next_cursor = q.page(&mut found);
+    let events: Vec<_> = found
+        .iter()
+        .map(|((height, i), (e, balance))| {
+            let mut v = event_json(c, *height, e);
+            v["index"] = (*i).into();
+            v["slot_balance"] = (*balance).into();
+            add_block_ref(c, *height, &mut v);
+            v
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "tip_height": c.height(),
+        "events": events,
+        "next_cursor": next_cursor,
+    }))
+}
+
+/// How every block voted on the slots that had candidates. With a `bundle`, only the votes cast
+/// while it was a candidate.
+fn drivechain_votes(
+    c: &ChainState,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let q = HistoryQuery::parse(params, c.height())?;
+    let mut found: Vec<((u64, u64), SlotVote)> = Vec::new();
+    c.scan_drivechain_votes(q.heights(), q.oldest_first, |height, mut votes| {
+        if !q.oldest_first {
+            votes.reverse();
+        }
+        for v in votes {
+            let at = (height, u64::from(v.slot));
+            if q.is_next(at)
+                && q.slot.is_none_or(|s| s == v.slot)
+                && q.bundle
+                    .is_none_or(|id| v.tally.iter().any(|(b, _)| *b == id))
+            {
+                found.push((at, v));
+            }
+        }
+        found.len() <= q.limit
+    })
+    .map_err(|e| e.to_string())?;
+    let next_cursor = q.page(&mut found);
+    let votes: Vec<_> = found
+        .iter()
+        .map(|((height, _), vote)| {
+            let mut v = vote_json(vote);
+            add_block_ref(c, *height, &mut v);
+            v
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "tip_height": c.height(),
+        "threshold": c.params.drivechain_threshold,
+        "votes": votes,
+        "next_cursor": next_cursor,
+    }))
+}
+
+/// Every peg-out proposal that got into the drivechain state and what became of it, newest first.
+/// `(slot, height)`, the height being the one that included it, names a single one.
+fn drivechain_pegouts(
+    c: &ChainState,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let q = HistoryQuery::parse(params, c.height())?;
+    if q.oldest_first {
+        return Err("peg-outs are only listed newest first".into());
+    }
+    let height = opt_u64(params, "height")?;
+    let known = PegoutStatus::ALL.map(PegoutStatus::name);
+    let status = opt_names(params, "status", &known)?;
+    let lowest = height.unwrap_or(q.from);
+    let mut tracker = PegoutTracker::default();
+    let mut found: Vec<((u64, u64), Pegout)> = Vec::new();
+    // Always from the tip, since what became of a proposal is in the blocks after it.
+    c.scan_drivechain_events(lowest..=c.height(), false, |h, b| {
+        let mut new = tracker.add_block(h, &b);
+        new.sort_by_key(|p| std::cmp::Reverse(p.slot));
+        for p in new {
+            let at = (h, u64::from(p.slot));
+            if h <= q.to
+                && q.is_next(at)
+                && height.is_none_or(|x| x == h)
+                && q.slot.is_none_or(|s| s == p.slot)
+                && q.bundle.is_none_or(|id| p.bundle.id() == id)
+                && status
+                    .as_ref()
+                    .is_none_or(|s| s.contains(&p.status().name()))
+            {
+                found.push((at, p));
+            }
+        }
+        found.len() <= q.limit
+    })
+    .map_err(|e| e.to_string())?;
+    let next_cursor = q.page(&mut found);
+    let state = c.drivechain_state();
+    let net = c.params.network;
+    let block_ref = |height: u64, txid: Option<Hash32>| {
+        let mut v = serde_json::json!({ "txid": txid.map(hex::encode) });
+        add_block_ref(c, height, &mut v);
+        v
+    };
+    let pegouts: Vec<_> = found
+        .iter()
+        .map(|(_, p)| {
+            let live = || {
+                let slot = &state.as_ref()?.slots[p.slot as usize];
+                Some(slot.candidates.iter().find(|x| x.bundle == p.bundle)?.votes)
+            };
+            let mut v = bundle_json(net, &p.bundle);
+            v["slot"] = p.slot.into();
+            v["status"] = p.status().name().into();
+            v["votes"] = p.final_votes.or_else(live).into();
+            v["bond"] = bond_json(net, &p.refund);
+            v["bond_amount"] = p.bond.into();
+            v["deadline"] = p
+                .proposed_height
+                .saturating_add(c.params.drivechain_period)
+                .into();
+            v["proposed"] = block_ref(p.proposed_height, p.proposed_txid);
+            v["approved"] = p.approved_height.map(|h| block_ref(h, None)).into();
+            v["paid"] = p.paid.map(|(h, txid)| block_ref(h, txid)).into();
+            v["dropped"] = p
+                .dropped
+                .map(|(h, reason)| {
+                    let mut v = block_ref(h, None);
+                    v["reason"] = reason.name().into();
+                    v
+                })
+                .into();
+            v
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "tip_height": c.height(),
+        "period_blocks": c.params.drivechain_period,
+        "threshold": c.params.drivechain_threshold,
+        "pegouts": pegouts,
+        "next_cursor": next_cursor,
+    }))
+}
+
 /// Relay an announcement of the outputs of `requests: [{fake_keys, refund_key?}]` so every miner
 /// can include the confirmed ones. Requests with no confirmed, mature output are skipped.
 fn drivechain_announce(ctx: &Arc<NodeContext>, params: &serde_json::Value) -> RpcResponse {
@@ -2066,6 +2499,19 @@ fn dispatch_rpc(
             drivechain_rpc(ctx, req.method.as_str(), &req.params)
         }
         "drivechain_announce" => drivechain_announce(ctx, &req.params),
+        "drivechain_block" | "drivechain_history" | "drivechain_pegouts" | "drivechain_votes" => {
+            let c = ctx.chain.lock().unwrap();
+            let res = match req.method.as_str() {
+                "drivechain_block" => drivechain_block(&c, &req.params),
+                "drivechain_history" => drivechain_history(&c, &req.params),
+                "drivechain_pegouts" => drivechain_pegouts(&c, &req.params),
+                _ => drivechain_votes(&c, &req.params),
+            };
+            match res {
+                Ok(v) => ok_resp(v),
+                Err(e) => err_resp(e),
+            }
+        }
 
         "seen_addresses" => {
             let filter = match parse_addr_hash_filter(&req.params) {

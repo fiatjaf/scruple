@@ -332,6 +332,7 @@ Available block-explorer JSON-RPC methods (authenticated via `X-Scruple-Cookie` 
 - **`info`** — includes `"txindex": true|false` alongside chain height, tip hash, UTXO count, mempool stats, and peer info.
 - **`get_tx`** — params `{"txid": "<64-hex>"}`. Resolves mempool transactions (even when `--txindex` is disabled) and confirmed transactions (requires `--txindex`), returning status (`"mempool"` / `"confirmed"`), confirmations, block height/hash/timestamp, `tx_index`, `bytes`, `fee`, `fee_per_byte`, decoded `inputs` (with resolved `address` and `amount`), decoded `outputs`, and `raw_hex`.
 - **`get_block`** — params `{"height": <u64>}` or `{"hash": "<64-hex>"}`, plus optional `"verbose": true` (default `false`). When `verbose` is `true`, appends `"txs"` containing full decoded transactions (`txid`, `wtxid`, `tx_index`, `is_coinbase`, `bytes`, `fee`, `fee_per_byte`, `inputs`, `outputs`).
+- **`drivechain_info`**, **`drivechain_block`**, **`drivechain_history`**, **`drivechain_pegouts`**, **`drivechain_votes`** — the drivechain slots now and since genesis: deposits, peg-outs and votes, for sidechain nodes and block explorers. See [`docs/drivechain-api.md`](docs/drivechain-api.md).
 - **`get_headers`** — params `{"from_height": <u64>, "count": <u64>}` (both optional; `count` defaults to `100` and is capped at `2000`; omitting `from_height` returns the most recent `count` headers ending at tip). Returns `{ tip_height, headers: [{ height, hash, prev_hash, merkle_root, timestamp, target_bits, nonce, work, tx_count, bytes }] }`.
 
 ---

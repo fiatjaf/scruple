@@ -407,6 +407,41 @@ impl DrivechainWallet {
 enum DrivechainAction {
     /// Show the treasury, per-slot balances, live peg-out candidates and announced proposals
     Info,
+    /// List what happened to the slots: deposits, peg-out proposals, approvals, payouts, drops and
+    /// refunds, newest first
+    History {
+        /// Only this slot (0-5)
+        #[arg(long)]
+        slot: Option<u8>,
+        /// Only this peg-out bundle id
+        #[arg(long)]
+        bundle: Option<String>,
+        /// Only these kinds of events (repeatable)
+        #[arg(long = "kind", value_parser = scruple::drivechain_history::EventKind::NAMES)]
+        kinds: Vec<String>,
+        /// Most events to show (up to 1000)
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+        /// Print the RPC reply as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the peg-out proposals that made it into the drivechain state and what became of them,
+    /// newest first
+    Pegouts {
+        /// Only this slot (0-5)
+        #[arg(long)]
+        slot: Option<u8>,
+        /// Only this peg-out bundle id
+        #[arg(long)]
+        bundle: Option<String>,
+        /// Most proposals to show (up to 1000)
+        #[arg(long, default_value_t = 20)]
+        limit: u64,
+        /// Print the RPC reply as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Get the address that deposits into a sidechain slot (fund it with `scruple send`)
     Deposit {
         /// Sidechain slot (0-5)
@@ -1097,6 +1132,68 @@ fn print_drivechain_info(v: &serde_json::Value) {
             "not included yet"
         };
         print_drivechain_bundle(&format!("proposal (slot {}, {status})", p["slot"]), p);
+    }
+}
+
+fn print_drivechain_history(v: &serde_json::Value) {
+    let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    for e in v["events"].as_array().into_iter().flatten() {
+        let bundle = || format!("bundle {}", s(&e["bundle"]));
+        let what = match e["kind"].as_str().unwrap_or_default() {
+            "deposit" => format!("deposit of {} grains to {}", e["amount"], s(&e["dest"])),
+            "proposed" => format!(
+                "proposed {} paying {} grains, deadline at height {}",
+                bundle(),
+                e["amount"],
+                e["deadline"]
+            ),
+            "extra_bond" => format!("extra bond of {} for {}", e["bond_amount"], bundle()),
+            "approved" => format!("approved {} with {} votes", bundle(), e["votes"]),
+            "paid" => format!("paid {}: {} grains", bundle(), e["amount"]),
+            "dropped" => format!(
+                "dropped {} ({}), it had {} votes",
+                bundle(),
+                s(&e["reason"]),
+                e["votes"]
+            ),
+            "refunded" if e["what"] == "deposit" => {
+                format!(
+                    "refunded deposit of {} grains to {}",
+                    e["amount"],
+                    s(&e["dest"])
+                )
+            }
+            "refunded" => format!("refunded the proposal of {}, never included", bundle()),
+            other => other.to_string(),
+        };
+        println!("height {} slot {}: {what}", e["height"], e["slot"]);
+    }
+    if v["next_cursor"].is_string() {
+        println!("(there are older ones, see --limit)");
+    }
+}
+
+fn print_drivechain_pegouts(v: &serde_json::Value) {
+    for p in v["pegouts"].as_array().into_iter().flatten() {
+        let status = match p["status"].as_str().unwrap_or_default() {
+            "voting" => format!("being voted on until height {}", p["deadline"]),
+            "dropped" => format!(
+                "dropped at height {} ({})",
+                p["dropped"]["height"],
+                p["dropped"]["reason"].as_str().unwrap_or_default()
+            ),
+            other => format!("{other} at height {}", p[other]["height"]),
+        };
+        print_drivechain_bundle(
+            &format!(
+                "slot {} height {}: {status}, {}/{} votes",
+                p["slot"], p["proposed"]["height"], p["votes"], v["threshold"]
+            ),
+            p,
+        );
+    }
+    if v["next_cursor"].is_string() {
+        println!("(there are older ones, see --limit)");
     }
 }
 
@@ -2900,6 +2997,44 @@ fn run() -> Result<(), String> {
             match action {
                 DrivechainAction::Info => {
                     print_drivechain_info(&call("drivechain_info", serde_json::json!({}))?)
+                }
+                DrivechainAction::History {
+                    slot,
+                    bundle,
+                    kinds,
+                    limit,
+                    json,
+                } => {
+                    let v = call(
+                        "drivechain_history",
+                        serde_json::json!({
+                            "slot": slot,
+                            "bundle": bundle,
+                            "kinds": (!kinds.is_empty()).then_some(kinds),
+                            "limit": limit,
+                        }),
+                    )?;
+                    if json {
+                        println!("{v:#}");
+                    } else {
+                        print_drivechain_history(&v);
+                    }
+                }
+                DrivechainAction::Pegouts {
+                    slot,
+                    bundle,
+                    limit,
+                    json,
+                } => {
+                    let v = call(
+                        "drivechain_pegouts",
+                        serde_json::json!({ "slot": slot, "bundle": bundle, "limit": limit }),
+                    )?;
+                    if json {
+                        println!("{v:#}");
+                    } else {
+                        print_drivechain_pegouts(&v);
+                    }
                 }
                 DrivechainAction::Deposit {
                     slot,

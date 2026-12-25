@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use scruple::chain::{now_unix_secs, ChainError, ChainState, TemplateOptions};
 use scruple::crypto::{address_hash_from_pubkey, generate_keypair_from_seed, sign_message, Hash32};
 use scruple::drivechain::{initial_state, Bundle, LocalVote, Owed, TaggedKey, TaggedOutput, SLOTS};
+use scruple::drivechain_history::{BlockHistory, Cast, EventKind, Refunded, SlotTotals};
 use scruple::params::{
     Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
 };
@@ -120,6 +121,52 @@ fn logged(chain: &mut ChainState) -> (String, Vec<String>) {
     let r = reports.remove(0);
     assert_eq!((r.height, r.hash), (chain.height(), chain.tip_hash()));
     (r.votes, r.events)
+}
+
+/// What each active block did, checking that every slot's coins are accounted for after each one.
+fn history(chain: &ChainState) -> Vec<BlockHistory> {
+    let state = chain.drivechain_state().unwrap_or_default();
+    let blocks: Vec<BlockHistory> = (0..=chain.height())
+        .map(|h| chain.drivechain_history_at(h).unwrap())
+        .collect();
+    let mut owed = [0u64; SLOTS];
+    for (h, b) in blocks.iter().enumerate() {
+        for e in &b.events {
+            let total = |b: &Bundle, bond: &Option<Output>| {
+                b.total() + bond.as_ref().map_or(0, |o| o.amount)
+            };
+            match &e.kind {
+                EventKind::Approved { bundle, bond, .. } => {
+                    owed[e.slot as usize] += total(bundle, bond)
+                }
+                EventKind::Paid { bundle, bond } => owed[e.slot as usize] -= total(bundle, bond),
+                _ => {}
+            }
+        }
+        for (slot, t) in b.totals.iter().enumerate() {
+            assert_eq!(
+                t.deposited + t.bonds,
+                t.paid + t.bonds_returned + t.balance + owed[slot],
+                "height {h} slot {slot}"
+            );
+        }
+    }
+    for (slot, s) in state.slots.iter().enumerate() {
+        assert_eq!(blocks.last().unwrap().totals[slot].balance, s.balance);
+    }
+    blocks
+}
+
+/// `(height, slot, kind)` of every event so far.
+fn event_list(chain: &ChainState) -> Vec<(u64, u8, &'static str)> {
+    (0..)
+        .zip(history(chain))
+        .flat_map(|(h, b)| {
+            b.events
+                .into_iter()
+                .map(move |e| (h, e.slot, e.kind.name()))
+        })
+        .collect()
 }
 
 /// Mine the node's template with its treasury tx left out. It pays no fee, so the coinbase still
@@ -298,6 +345,43 @@ fn drivechain_full_lifecycle_on_devnet() {
     assert_eq!(paid[0].1.output, receiver);
     let treasury_utxo = chain.get_utxo(&st.treasury.unwrap()).unwrap();
     assert_eq!(treasury_utxo.output.amount, 10_000 + 60_200_000);
+
+    let blocks = history(&chain);
+    assert!(blocks[4].treasury_created);
+    assert_eq!(
+        event_list(&chain),
+        [
+            (7, 2, "deposit"),
+            (7, 2, "proposed"),
+            (17, 2, "approved"),
+            (17, 2, "paid"),
+        ]
+    );
+    let paid = &blocks[17].events[1];
+    let tx = chain.get_block_by_height(17).unwrap().transactions[1].txid();
+    assert_eq!(paid.txid, Some(tx));
+    assert_eq!(blocks[17].events[0].txid, None);
+    assert_eq!(
+        blocks[17].totals[2],
+        SlotTotals {
+            balance: 60_200_000,
+            deposits: 1,
+            deposited: 100_000_000,
+            proposals: 1,
+            bonds: 200_000,
+            payouts: 1,
+            paid: 40_000_000,
+            bonds_returned: 0,
+            dropped: 0,
+        }
+    );
+    for (h, block) in (7u32..).zip(&blocks[7..17]) {
+        let v = &block.votes[..];
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].cast, Cast::Up(single(&receiver).id()));
+        assert_eq!(v[0].tally, [(single(&receiver).id(), h - 6)]);
+    }
+    assert!(blocks[17].votes.is_empty());
 }
 
 #[test]
@@ -561,6 +645,8 @@ fn drivechain_state_follows_reorgs() {
     a.drivechain_register(depo.output(None));
     mine(&mut a, &m, &mut pow);
     assert_eq!(a.drivechain_state().unwrap().slots[1].balance, 100_000_000);
+    assert_eq!(event_list(&a), [(7, 1, "deposit")]);
+    let lost = a.tip_hash();
     mine(&mut b, &m, &mut pow);
     mine(&mut b, &m, &mut pow);
 
@@ -576,10 +662,15 @@ fn drivechain_state_follows_reorgs() {
     assert_eq!(st, b.drivechain_state().unwrap());
     assert_eq!(st.slots[1].balance, 0);
     assert_eq!(st.treasury, Some(treasury_h4));
+    // The history forgets the losing branch.
+    assert_eq!(event_list(&a), []);
+    assert_eq!(history(&a), history(&b));
+    assert_eq!(a.active_height_of(&lost), None);
 
     // The deposit output is unspent again on the winning branch and gets included next block.
     mine(&mut a, &m, &mut pow);
     assert_eq!(a.drivechain_state().unwrap().slots[1].balance, 100_000_000);
+    assert_eq!(event_list(&a), [(9, 1, "deposit")]);
 }
 
 #[test]
@@ -812,6 +903,17 @@ fn drivechain_refund_path_lets_the_creator_take_back_outputs_not_yet_included() 
     let paid = chain.utxos_for_addresses(&[dest.addr_hash]);
     assert_eq!(paid.len(), 1);
     assert!(paid[0].1.output.amount > 18_000);
+    let got = &history(&chain)[6].events;
+    let refund = got.iter().find(|e| e.slot == 0).unwrap();
+    assert_eq!(
+        refund.kind,
+        EventKind::Refunded {
+            what: Refunded::Proposal(refunded.bundle().unwrap()),
+            amount: 200_000,
+            outpoint: op,
+        }
+    );
+    assert_eq!(event_list(&chain).len(), 2);
 }
 
 #[test]
@@ -858,6 +960,7 @@ fn drivechain_state_survives_a_restart() {
     // Reopened from disk, the node has the same state and keeps applying votes on top of it.
     let mut chain = ChainState::open(params, &dir, &mut pow).unwrap();
     assert_eq!(chain.drivechain_state().unwrap(), before);
+    assert_eq!(event_list(&chain), [(5, 4, "proposed")]);
     set_vote(4, up(&receiver));
     mine(&mut chain, &m, &mut pow);
     assert_eq!(
@@ -1009,6 +1112,10 @@ fn peg_outs_are_approved_at_the_threshold_even_without_a_treasury_tx() {
     let treasury_utxo = chain.get_utxo(&st.treasury.unwrap()).unwrap();
     assert_eq!(treasury_utxo.output.amount, 10_000 + 60_200_000);
     assert_eq!(treasury_utxo.output.addr_hash, st.treasury_address());
+    assert_eq!(
+        event_list(&chain)[2..],
+        [(17, 2, "approved"), (24, 2, "paid")]
+    );
 }
 
 #[test]
@@ -1066,6 +1173,9 @@ fn stale_candidates_are_kicked_without_a_treasury_tx() {
     assert_eq!(st.treasury, treasury, "still no treasury tx");
     assert!(st.slots[0].candidates.is_empty());
     assert_eq!(st.slots[0].balance, 150_000, "the bond stays in the slot");
+    assert_eq!(event_list(&chain), [(6, 0, "proposed"), (16, 0, "dropped")]);
+    assert_eq!(history(&chain)[7].votes[0].cast, Cast::Down);
+    assert_eq!(history(&chain)[8].votes[0].cast, Cast::Abstain);
 }
 
 #[test]
